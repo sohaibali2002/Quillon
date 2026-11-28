@@ -44,6 +44,8 @@ export type Session = {
   name: string;
   email: string;
   roles: string[];
+  /** Explicit organisation claim from the IdP (org_id / tid / org), when sent. */
+  org?: string;
   /** Issued-at (seconds). Lets revocation cut off tokens minted before a point. */
   iat?: number;
   exp: number;

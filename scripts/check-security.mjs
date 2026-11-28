@@ -915,6 +915,70 @@ await check("code execution and machine routes require a member, and reads requi
   }
 });
 
+await check("attachment reads require a matching owner and tenant, with no optional identity", async () => {
+  const att = await import("../src/lib/attachments.ts");
+  const saved = await att.saveUpload({
+    tenant: "acme.test",
+    ownerId: "alice",
+    filename: "note.txt",
+    mediaType: "text/plain",
+    data: Buffer.from("hello"),
+  });
+  const mine = await att.readUpload(saved.id, { tenant: "acme.test", owner: "alice" });
+  assert.equal(mine?.meta.filename, "note.txt");
+  assert.equal(
+    await att.readUpload(saved.id, { tenant: "acme.test", owner: "mallory" }),
+    null,
+    "another owner in the same tenant could read the file",
+  );
+  assert.equal(
+    await att.readUpload(saved.id, { tenant: "evil.test", owner: "alice" }),
+    null,
+    "another tenant could read the file",
+  );
+  // Identity is mandatory: a call with none must fail, not fall open.
+  await assert.rejects(() => att.readUpload(saved.id), "readUpload accepted a read with no identity");
+  const source = readFileSync(new URL("../src/lib/attachments.ts", import.meta.url), "utf8");
+  assert.doesNotMatch(source, /identity\?:/);
+});
+
+await check("read results carrying a restricted field are refused below administrator", () => {
+  const employee = { data: { records: [{ employee_name: "A", ssn: "000-00-0000" }] } };
+  assert.notEqual(records.readPolicyReason("netsuite", "ns_search_records", employee, "member"), null);
+  assert.notEqual(records.readPolicyReason("netsuite", "ns_search_records", employee, "viewer"), null);
+  assert.equal(records.readPolicyReason("netsuite", "ns_search_records", employee, "admin"), null);
+  assert.equal(
+    records.readPolicyReason("hubspot", "hs_list_contacts", { contacts: [{ email: "a@b.test" }] }, "member"),
+    null,
+  );
+});
+
+await check("routes that run tools build them from the scoped toolset, never from builtinTools", () => {
+  const read = (p) => readFileSync(new URL(`../${p}`, import.meta.url), "utf8");
+  for (const route of ["src/app/api/generate/route.ts", "src/app/api/workflow/route.ts"]) {
+    const source = read(route);
+    assert.doesNotMatch(source, /builtinTools/, `${route} still hands models the raw builtin surface`);
+    assert.match(source, /scopedToolset\(/, `${route} does not scope tools to the caller`);
+    assert.match(source, /enforceRateLimit\(/, `${route} has no rate limit`);
+  }
+  const workflow = readFileSync(new URL("../src/lib/workflow.ts", import.meta.url), "utf8");
+  assert.doesNotMatch(workflow, /builtinTools/);
+  assert.match(workflow, /tools: ToolSet = \{\}/, "runWorkers must default to no tools");
+  for (const route of ["src/app/api/chat/route.ts", "src/app/api/agent/route.ts"]) {
+    assert.doesNotMatch(read(route), /"system", "user", "assistant"/, `${route} accepts a client system message`);
+  }
+  assert.match(readFileSync(new URL("../src/app/api/structured/route.ts", import.meta.url), "utf8"), /z\.object\(/);
+});
+
+await check("sandbox mounts fail closed and cgroup limits are verified", () => {
+  const jail = readFileSync(new URL("../src/lib/sandbox-isolation.ts", import.meta.url), "utf8");
+  assert.match(jail, /mount --rbind "\$d" "\$R\$d" 2>\/dev\/null \|\| exit 45/);
+  assert.match(jail, /mount --rbind "\$NM" "\$R\/nm" 2>\/dev\/null \|\| exit 44/);
+  assert.match(jail, /quillon-ro-probe/, "node_modules is not probed for write access after the ro remount");
+  const cg = readFileSync(new URL("../src/lib/cgroup.ts", import.meta.url), "utf8");
+  assert.match(cg, /readFileSync\(join\(dir, file\), "utf8"\)/, "cgroup limits are written without reading them back");
+});
+
 console.log(`\n${passed} passed${failures.length ? `, ${failures.length} FAILED` : ""}`);
 if (failures.length) {
   for (const f of failures) console.log(`  - ${f}`);

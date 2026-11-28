@@ -4,10 +4,9 @@
 // The orchestrator plans subtasks with a structured output schema, workers run
 // in parallel (Promise.all), each a specialist, and a synthesizer aggregates
 // their results. Every stage is a separate agent with its own instructions.
-import { generateText, Output, stepCountIs, ToolLoopAgent } from "ai";
+import { generateText, Output, stepCountIs, ToolLoopAgent, type ToolSet } from "ai";
 import { z } from "zod";
 import { resolveModelAny } from "@/lib/models";
-import { builtinTools } from "@/lib/tools";
 
 export const MAX_TASKS = 5;
 
@@ -94,6 +93,11 @@ export async function runWorkers(
   plan: Plan,
   prompt: string,
   onDone?: (index: number, result: WorkerResult, meta: WorkerMeta) => void,
+  // The caller owns tool policy: whatever it passes here has already been
+  // filtered by manifest authority, capability grants and record policy. The
+  // default is no tools at all, so a caller that forgets cannot hand a worker
+  // the admin surface (`runCode`, shell, ERP writes).
+  tools: ToolSet = {},
 ): Promise<WorkerResult[]> {
   const finished: number[] = [];
   return Promise.all(
@@ -102,7 +106,7 @@ export async function runWorkers(
       const worker = new ToolLoopAgent({
         model: await resolveModelAny(modelId),
         instructions: WORKER_INSTRUCTIONS[task.kind],
-        tools: builtinTools,
+        tools,
         stopWhen: stepCountIs(5),
         output: Output.object({ schema: workerSchema }),
       });

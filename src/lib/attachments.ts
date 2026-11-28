@@ -144,18 +144,14 @@ export async function saveUpload(input: {
  */
 export async function readUpload(
   id: string,
-  identity?: { tenant?: string; owner?: string },
+  identity: { tenant?: string; owner?: string },
 ): Promise<{ meta: UploadedFile; data: Buffer } | null> {
   if (!/^[0-9a-f-]{36}$/i.test(id)) return null;
-  let record: { tenant: string; ownerId: string } | null = null;
+  const tenant = tenantScope(identity.tenant);
   const row = getDb()
-    .prepare("SELECT tenant_id, owner_id FROM uploads WHERE id = ?")
-    .get(id) as { tenant_id: string; owner_id: string } | undefined;
-  if (row) record = { tenant: row.tenant_id, ownerId: row.owner_id };
-  if (identity) {
-    const tenant = tenantScope(identity.tenant);
-    if (!record || record.tenant !== tenant || record.ownerId !== identity.owner) return null;
-  }
+    .prepare("SELECT tenant_id, owner_id FROM uploads WHERE id = ? AND tenant_id = ? AND owner_id = ?")
+    .get(id, tenant, identity.owner ?? "") as { tenant_id: string; owner_id: string } | undefined;
+  if (!row || row.tenant_id !== tenant || row.owner_id !== identity.owner) return null;
   try {
     const meta = JSON.parse(await readFile(path.join(UPLOAD_DIR, `${id}.json`), "utf8")) as UploadedFile;
     const data = await readFile(path.join(UPLOAD_DIR, id));
@@ -187,6 +183,7 @@ function fileSizeOf(part: FilePart): number {
 // conversation owner's identity — the chat route sets the tenant context.
 export async function resolveAttachmentsForModel(
   messages: UIMessage[],
+  identity: { tenant?: string; owner?: string },
 ): Promise<{ messages: UIMessage[]; notes: string[] }> {
   const lastUser = [...messages].reverse().find((m) => m.role === "user");
   const notes: string[] = [];
@@ -206,7 +203,7 @@ export async function resolveAttachmentsForModel(
       const id = uploadedFileId(part.url);
       if (isLatestUser) {
         if (id) {
-          const stored = await readUpload(id);
+          const stored = await readUpload(id, identity);
           if (!stored) throw new Error(`Attachment "${part.filename ?? id}" was not found; upload it again.`);
           if (stored.meta.bytes > MAX_FILE_BYTES) {
             throw new Error(`Files are limited to ${MAX_FILE_BYTES / (1024 * 1024)} MB.`);

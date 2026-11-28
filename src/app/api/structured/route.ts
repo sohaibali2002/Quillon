@@ -10,7 +10,8 @@ import { Output, generateText, streamText } from "ai";
 import { z } from "zod";
 import { resolveModelAny as resolveModel } from "@/lib/models";
 
-import { guard } from "@/lib/guard";
+import { guard, capabilitySubject } from "@/lib/guard";
+import { enforceRateLimit } from "@/lib/rate-limit";
 export const maxDuration = 30;
 
 const recipeSchema = z.object({
@@ -20,12 +21,29 @@ const recipeSchema = z.object({
   servings: z.number().int().positive(),
 });
 
+// A bounded body instead of `await req.json()` into a model call: an unbounded
+// prompt is both a cost and a prompt-injection surface.
+const bodySchema = z.object({
+  prompt: z.string().max(20_000).optional(),
+  kind: z.enum(["object", "array"]).optional(),
+  stream: z.boolean().optional(),
+  model: z.string().max(200).optional(),
+});
+
 export async function POST(req: Request) {
   const denied = await secure(req);
   if (denied instanceof Response) return denied;
+  const limited = enforceRateLimit(capabilitySubject(denied), "structured", 20, 60_000);
+  if (limited) return limited;
 
-  const { prompt, kind = "object", stream: asStream = false, model: modelId } =
-    await req.json();
+  const parsed = bodySchema.safeParse(await req.json().catch(() => null));
+  if (!parsed.success) {
+    return Response.json(
+      { error: { code: "bad_request", message: "Invalid request body." } },
+      { status: 400 },
+    );
+  }
+  const { prompt, kind = "object", stream: asStream = false, model: modelId } = parsed.data;
 
   const model = await resolveModel(modelId);
   const output =

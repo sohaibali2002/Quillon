@@ -14,17 +14,12 @@ type Bucket = { count: number; resetAt: number };
 const buckets = new Map<string, Bucket>();
 const MAX_BUCKETS = 10_000;
 
+// Only expired buckets go: dropping live ones (the old "oldest half" fallback)
+// let a flood of fresh identities reset the counter of anyone already limited,
+// so an attacker could evict its own bucket and start over.
 function sweep(now: number): void {
   if (buckets.size < MAX_BUCKETS) return;
   for (const [key, b] of buckets) if (now >= b.resetAt) buckets.delete(key);
-  // Still full of live buckets: drop the oldest half rather than grow forever.
-  if (buckets.size >= MAX_BUCKETS) {
-    let drop = Math.floor(buckets.size / 2);
-    for (const key of buckets.keys()) {
-      if (drop-- <= 0) break;
-      buckets.delete(key);
-    }
-  }
 }
 
 /** Counts one hit for `key`; pure enough to test by passing `now`. */
@@ -33,6 +28,12 @@ export function take(key: string, limit: number, windowMs: number, now = Date.no
   sweep(now);
   const bucket = buckets.get(key);
   if (!bucket || now >= bucket.resetAt) {
+    if (buckets.size >= MAX_BUCKETS) {
+      // A new identity at capacity is refused rather than evicting a live one.
+      let soonest = windowMs;
+      for (const b of buckets.values()) soonest = Math.min(soonest, Math.max(1, b.resetAt - now));
+      return { ok: false, retryAfterMs: soonest };
+    }
     buckets.set(key, { count: 1, resetAt: now + windowMs });
     return { ok: true, remaining: limit - 1 };
   }

@@ -90,8 +90,35 @@ function allowedByOperator(connector: string, needle: string): boolean {
 }
 
 /**
+ * Why this read result may not reach the model, or null. Reads were previously
+ * unrestricted, so a member could ask a connector for an employee record and
+ * the response — salary, bank account, SSN — went straight into the prompt and
+ * the transcript. Only the sensitive-field names are checked here; ordinary
+ * opportunity and ticket payloads do not carry them.
+ */
+export function readPolicyReason(
+  connector: string | undefined,
+  action: string,
+  result: unknown,
+  role: Role,
+): string | null {
+  if (!connector || role === "admin") return null;
+  if (!RESTRICTED_CONNECTORS.has(connector)) return null;
+
+  const keys: string[] = [];
+  collect(result, 0, keys, []);
+  for (const key of keys) {
+    for (const token of tokens(key)) {
+      if (!RESTRICTED_FIELDS.test(token)) continue;
+      if (allowedByOperator(connector, token)) continue;
+      return `the read returned the restricted field "${key}"; "${action}" results are administrator-only.`;
+    }
+  }
+  return null;
+}
+
+/**
  * Why this write is not allowed for the role, or null when it may proceed.
- * Reads are never restricted here; the authority table settles those.
  */
 export function recordPolicyReason(
   connector: string | undefined,

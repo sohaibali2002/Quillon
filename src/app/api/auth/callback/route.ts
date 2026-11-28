@@ -84,6 +84,13 @@ export async function GET(req: NextRequest) {
     name: String(claims.name ?? claims.preferred_username ?? "Signed-in user"),
     email: String(claims.email ?? claims.preferred_username ?? ""),
     roles: Array.isArray(claims.roles) ? claims.roles.map(String) : [],
+    // Tenancy from the IdP when it says so; the email domain is only a fallback
+    // (see lib/rbac.ts), because a verified org claim is the only trustworthy
+    // partition and a domain can be shared or spoofed by the IdP administrator.
+    ...(typeof (claims.org_id ?? claims.tid ?? claims.org) === "string" &&
+    String(claims.org_id ?? claims.tid ?? claims.org).trim()
+      ? { org: String(claims.org_id ?? claims.tid ?? claims.org).trim() }
+      : {}),
     iat: now,
     exp: now + Math.min(tokens.expires_in ?? 3600, 60 * 60 * 12),
   };

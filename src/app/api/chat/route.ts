@@ -52,7 +52,9 @@ const bodySchema = z.object({
     .array(
       z.object({
         id: z.string().min(1),
-        role: z.enum(["system", "user", "assistant"]),
+        // The server owns the system prompt; a client-supplied one would let a
+        // caller rewrite the assistant's rules (tool policy, refusal rules).
+        role: z.enum(["user", "assistant"]),
         parts: z.array(partSchema).max(200),
       }),
     )
@@ -110,7 +112,10 @@ export async function POST(req: Request) {
   // for this turn's files; older turns become text placeholders.
   let resolved: { messages: UIMessage[] };
   try {
-    resolved = await resolveAttachmentsForModel(messages as UIMessage[]);
+    resolved = await resolveAttachmentsForModel(messages as UIMessage[], {
+      tenant: principal.tenant,
+      owner: principal.owner,
+    });
   } catch (error) {
     return Response.json(
       { error: { message: error instanceof Error ? error.message : "Invalid attachment." } },

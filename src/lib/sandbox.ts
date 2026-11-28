@@ -15,7 +15,7 @@ import { mkdtemp, writeFile, rm, readdir, stat, readFile } from "node:fs/promise
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isolationRefusal, isolationRequired, sandboxIsolation } from "@/lib/sandbox-isolation";
-import { DEFAULT_LIMITS, createCgroup, type CgroupHandle } from "@/lib/cgroup";
+import { createCgroup, type CgroupHandle } from "@/lib/cgroup";
 
 export const MAX_TIMEOUT_MS = 15_000;
 export const MAX_CODE_CHARS = 100_000;
@@ -241,9 +241,21 @@ export async function runCode(input: SandboxInput): Promise<SandboxResult> {
     return await new Promise<SandboxResult>((resolve) => {
       group = createCgroup();
       if (group) {
-        limitsNote =
-          `cgroup v2: ${Math.round(DEFAULT_LIMITS.memoryBytes / 1048576)} MiB memory, ` +
-          `${DEFAULT_LIMITS.pids} pids, ${DEFAULT_LIMITS.cpuQuota / DEFAULT_LIMITS.cpuPeriod} CPU`;
+        const a = group.applied;
+        const parts: string[] = [];
+        if (a.memoryBytes) parts.push(`${Math.round(a.memoryBytes / 1048576)} MiB memory`);
+        if (a.pids) parts.push(`${a.pids} pids`);
+        if (a.cpuQuota && a.cpuPeriod) parts.push(`${a.cpuQuota / a.cpuPeriod} CPU`);
+        if (parts.length > 0) limitsNote = `cgroup v2 (verified): ${parts.join(", ")}`;
+        // A deployment that depends on containment must not silently run
+        // without it: refuse the run instead of reporting an unbounded one.
+        if (process.env.QUILLON_SANDBOX_REQUIRE_LIMITS === "1" && (!a.memoryBytes || !a.pids)) {
+          group.remove();
+          group = null;
+          limitsNote = undefined;
+          resolve(finish(null, "resource limits are required but the kernel refused them", "", "", false));
+          return;
+        }
       }
       const command = isolation.prefix.length ? isolation.prefix[0] : argv[0];
       const args = isolation.prefix.length
@@ -276,8 +288,31 @@ export async function runCode(input: SandboxInput): Promise<SandboxResult> {
       // exists; the limits then apply to the whole process tree under it.
       if (group && child.pid) {
         // Never claim a cap the kernel did not accept: if the move fails the
-        // child runs unlimited and the result must say so.
-        if (!group.attach(child.pid)) {
+        // child runs unlimited and the result must say so. Freeze the child for
+        // the move so it cannot allocate or fork between spawn and attach.
+        let frozen = false;
+        try {
+          frozen = process.kill(-child.pid, "SIGSTOP");
+        } catch {
+          try {
+            frozen = process.kill(child.pid, "SIGSTOP");
+          } catch {
+            frozen = false;
+          }
+        }
+        const attached = group.attach(child.pid);
+        if (frozen) {
+          try {
+            process.kill(-child.pid, "SIGCONT");
+          } catch {
+            try {
+              child.kill("SIGCONT");
+            } catch {
+              /* already gone */
+            }
+          }
+        }
+        if (!attached) {
           group.remove();
           group = null;
           limitsNote = undefined;

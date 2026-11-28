@@ -37,6 +37,10 @@ export type CgroupHandle = {
   dir: string;
   /** Moves a live pid into the group; false when the move failed. */
   attach: (pid: number) => boolean;
+  /** Limits the kernel actually accepted (read back from the control file). */
+  applied: Partial<CgroupLimits>;
+  /** Blocks until the group is empty, or gives up after `ms`. */
+  waitEmpty: (ms: number) => boolean;
   remove: () => void;
 };
 
@@ -70,6 +74,20 @@ export function createCgroup(limits: CgroupLimits = DEFAULT_LIMITS): CgroupHandl
       return false;
     }
   };
+  // A write that returns 0 is not proof the kernel took the value: some
+  // hierarchies ignore unsupported files. Read the control file back and treat
+  // only a matching value as an applied limit, so a report never claims a cap
+  // the kernel does not enforce.
+  const applied: Partial<CgroupLimits> = {};
+  const enforce = (file: string, value: string, key: keyof CgroupLimits, parsed: number) => {
+    if (!write(file, value)) return;
+    try {
+      const actual = readFileSync(join(dir, file), "utf8").trim();
+      if (actual === value || Number(actual.split(/\s+/)[0]) === parsed) applied[key] = parsed;
+    } catch {
+      /* cannot verify -> not claimed */
+    }
+  };
   // Controllers must be enabled in the parent for the child's files to accept
   // values; no-op when the parent already delegates them.
   try {
@@ -77,15 +95,46 @@ export function createCgroup(limits: CgroupLimits = DEFAULT_LIMITS): CgroupHandl
   } catch {
     /* inherited delegation is fine */
   }
-  if (limits.memoryBytes > 0) write("memory.max", String(limits.memoryBytes));
+  if (limits.memoryBytes > 0) enforce("memory.max", String(limits.memoryBytes), "memoryBytes", limits.memoryBytes);
   write("memory.swap.max", "0");
-  if (limits.pids > 0) write("pids.max", String(limits.pids));
-  if (limits.cpuQuota > 0) write("cpu.max", `${limits.cpuQuota} ${limits.cpuPeriod}`);
+  if (limits.pids > 0) enforce("pids.max", String(limits.pids), "pids", limits.pids);
+  if (limits.cpuQuota > 0) {
+    enforce("cpu.max", `${limits.cpuQuota} ${limits.cpuPeriod}`, "cpuQuota", limits.cpuQuota);
+    if (applied.cpuQuota) applied.cpuPeriod = limits.cpuPeriod;
+  }
   // Kill the whole group on teardown so nothing escapes by re-parenting.
   write("cgroup.kill", "0");
 
+  // No controller accepted a value: the "group" contains nothing and reporting
+  // it as containment would be a lie. Drop it and let the caller run bare.
+  if (Object.keys(applied).length === 0) {
+    try {
+      rmdirSync(dir);
+    } catch {
+      /* best effort */
+    }
+    return null;
+  }
+
+  // Poll cgroup.events until the group reports no live processes (teardown).
+  const waitEmpty = (ms: number) => {
+    const deadline = Date.now() + ms;
+    while (Date.now() < deadline) {
+      try {
+        const events = readFileSync(join(dir, "cgroup.events"), "utf8");
+        if (/^populated\s+0$/m.test(events)) return true;
+      } catch {
+        return true; // group already gone
+      }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+    }
+    return false;
+  };
+
   return {
     dir,
+    applied,
+    waitEmpty,
     attach: (pid: number) => {
       try {
         writeFileSync(join(dir, "cgroup.procs"), String(pid));
@@ -97,6 +146,9 @@ export function createCgroup(limits: CgroupLimits = DEFAULT_LIMITS): CgroupHandl
     remove: () => {
       try {
         writeFileSync(join(dir, "cgroup.kill"), "1");
+        // Removal only succeeds once the group is empty; poll instead of
+        // assuming the kill took effect immediately.
+        waitEmpty(2_000);
       } catch {
         /* already empty */
       }

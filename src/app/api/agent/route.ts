@@ -42,7 +42,9 @@ const bodySchema = z.object({
   messages: z
     .array(
       z.object({
-        role: z.enum(["system", "user", "assistant"]),
+        // The server owns the system prompt; accepting one from the client
+        // lets a caller replace the agent's operating rules.
+        role: z.enum(["user", "assistant"]),
         parts: z.array(z.record(z.string(), z.unknown())),
       }),
     )

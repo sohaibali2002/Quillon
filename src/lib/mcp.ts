@@ -52,7 +52,7 @@ function fromRow(r: McpServerRow): McpServer {
     url: r.url,
     command: r.command,
     args: JSON.parse(r.args) as string[],
-    env: openEnv(r.env),
+    env: openEnv(r.id, r.env),
     enabled: r.enabled === 1,
     createdAt: r.created_at,
   };
@@ -121,7 +121,7 @@ export async function addMcpServer(input: {
       server.url,
       server.command,
       JSON.stringify(server.args),
-      sealEnv(server.env),
+      sealEnv(server.id, server.env),
       server.createdAt,
     );
   return server;
@@ -252,9 +252,15 @@ export function validateStdioArgs(command: string, args: string[]): void {
 }
 
 // Environment variables hold credentials, so they are encrypted at rest with
-// the connector-token cipher and only decrypted for the transport.
-function sealEnv(env: Record<string, string>): string {
-  return JSON.stringify(Object.fromEntries(Object.entries(env).map(([k, v]) => [k, encryptToken(connectorsSecret(), v)])));
+// the connector-token cipher and only decrypted for the transport. The server
+// id and variable name are the AAD, so a blob lifted from one server (or
+// renamed) will not decrypt anywhere else.
+function sealEnv(serverId: string, env: Record<string, string>): string {
+  return JSON.stringify(
+    Object.fromEntries(
+      Object.entries(env).map(([k, v]) => [k, encryptToken(connectorsSecret(), v, `${serverId}:env:${k}`)]),
+    ),
+  );
 }
 
 // Our sealed format is iv.tag.ciphertext with a 12-byte iv (16 base64url chars)
@@ -265,7 +271,7 @@ function looksSealed(value: string): boolean {
   return parts.length === 3 && parts[0].length === 16 && parts[1].length === 22 && parts[2].length > 0;
 }
 
-function openEnv(stored: string): Record<string, string> {
+function openEnv(serverId: string, stored: string): Record<string, string> {
   let parsed: Record<string, string>;
   try {
     parsed = JSON.parse(stored) as Record<string, string>;
@@ -279,27 +285,44 @@ function openEnv(stored: string): Record<string, string> {
     entries.map(([k, v]) => {
       if (typeof v !== "string") throw new Error(`MCP environment variable ${k} is not a string.`);
       try {
-        return [k, decryptToken(secret, v)];
+        return [k, decryptToken(secret, v, `${serverId}:env:${k}`)];
       } catch {
-        // A value in the sealed format that will not decrypt is a key mismatch
-        // or tampering: refuse the server instead of passing the ciphertext (or
-        // whatever else it is) to the process as a credential. Only values that
-        // are not in the sealed format can be legacy plaintext.
-        if (looksSealed(v)) {
-          throw new Error(`MCP environment variable ${k} cannot be decrypted with the current key; re-save this server.`);
+        // A row saved before the AAD binding has no context to check against;
+        // decrypt it once without AAD so existing servers keep working.
+        try {
+          return [k, decryptToken(secret, v)];
+        } catch {
+          // A value in the sealed format that will not decrypt is a key
+          // mismatch or tampering: refuse the server instead of passing the
+          // ciphertext (or whatever else it is) to the process as a credential.
+          // Only values that are not in the sealed format can be legacy
+          // plaintext.
+          if (looksSealed(v)) {
+            throw new Error(
+              `MCP environment variable ${k} cannot be decrypted with the current key; re-save this server.`,
+            );
+          }
+          return [k, v];
         }
-        return [k, v];
       }
     }),
   );
 }
 
-function withTimeout<T>(p: Promise<T>, what: string): Promise<T> {
+// A promise race leaves the work running: without a teardown the stdio child
+// stays alive and the next call queues behind a hung server. `onTimeout` gets
+// the chance to abort the signal and close the transport.
+function withTimeout<T>(p: Promise<T>, what: string, onTimeout?: () => void): Promise<T> {
   return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(
-      () => reject(new Error(`MCP ${what} timed out after ${CONNECT_TIMEOUT_MS / 1000}s.`)),
-      CONNECT_TIMEOUT_MS,
-    );
+    const fail = () => {
+      try {
+        onTimeout?.();
+      } catch {
+        /* teardown must not mask the timeout */
+      }
+      reject(new Error(`MCP ${what} timed out after ${CONNECT_TIMEOUT_MS / 1000}s.`));
+    };
+    const timer = setTimeout(fail, CONNECT_TIMEOUT_MS);
     p.then(
       (v) => {
         clearTimeout(timer);
@@ -521,9 +544,21 @@ function serverToolset(
           verifyToolPin(server, live as Parameters<typeof verifyToolPin>[1]);
           // No retry wraps this call: once the invocation starts, an error may
           // mean the write landed and the response was lost.
+          const controller = new AbortController();
           return withTimeout(
-            impl.execute(args, { toolCallId: randomUUID(), messages: [], context: {} }) as Promise<unknown>,
+            impl.execute(args, {
+              toolCallId: randomUUID(),
+              messages: [],
+              context: {},
+              abortSignal: controller.signal,
+            }) as Promise<unknown>,
             `call "${name}" on "${server.name}"`,
+            () => {
+              controller.abort();
+              // A hung stdio server is not recoverable by waiting: drop it so
+              // the child is killed and the next call reconnects cleanly.
+              dropClient(server.id);
+            },
           );
         }),
     };
@@ -642,9 +677,19 @@ export async function callMcpTool(
       ]),
     );
     verifyToolPin(server, live as Parameters<typeof verifyToolPin>[1]);
+    const controller = new AbortController();
     return withTimeout(
-      impl.execute(args, { toolCallId: randomUUID(), messages: [], context: {} }) as Promise<unknown>,
+      impl.execute(args, {
+        toolCallId: randomUUID(),
+        messages: [],
+        context: {},
+        abortSignal: controller.signal,
+      }) as Promise<unknown>,
       `call "${toolName}"`,
+      () => {
+        controller.abort();
+        dropClient(server.id);
+      },
     );
   });
 }

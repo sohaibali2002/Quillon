@@ -10,7 +10,11 @@ async function secure(req: Request) {
 //   Body: { prompt, model? }
 import { createUIMessageStream, createUIMessageStreamResponse } from "ai";
 import { z } from "zod";
-import { guard } from "@/lib/guard";
+import { guard, capabilitySubject } from "@/lib/guard";
+import { enforceRateLimit } from "@/lib/rate-limit";
+import { principalForSession, roleOf } from "@/lib/rbac";
+import { scopedToolset } from "@/lib/tool-registry";
+import { enforceCapabilities, selectRelevantTools, withRecordPolicy, withToolTimeouts } from "@/lib/tool-policy";
 import {
   runOrchestrator,
   runSynthesizer,
@@ -52,6 +56,8 @@ function promptFrom(body: { prompt?: string; messages?: unknown[] }) {
 export async function POST(req: Request) {
   const denied = await secure(req);
   if (denied instanceof Response) return denied;
+  const limited = enforceRateLimit(capabilitySubject(denied), "workflow", 6, 60_000);
+  if (limited) return limited;
 
   let raw: unknown;
   try {
@@ -86,6 +92,32 @@ export async function POST(req: Request) {
     );
   }
   const { model } = parsed.data;
+
+  // Workers run with the same filtered toolset as chat and agent: manifest
+  // authority for the caller's role, capability grants bound to the signed-in
+  // identity, record restrictions and one timeout per call. Without this the
+  // workers received the raw builtin surface — including `runCode`, which the
+  // manifest classes as admin — regardless of who was signed in.
+  const principal = principalForSession(denied);
+  const role = roleOf(denied);
+  const unified = await scopedToolset("workflow", principal, role);
+  if (unified.mcpErrors.length > 0) {
+    console.error("mcp toolset errors:", JSON.stringify(unified.mcpErrors));
+  }
+  const tools = withToolTimeouts(
+    selectRelevantTools(
+      withRecordPolicy(
+        enforceCapabilities(unified.tools, unified.catalog, {
+          subject: capabilitySubject(denied),
+          role,
+        }),
+        unified.catalog,
+        role,
+      ),
+      unified.catalog,
+      prompt,
+    ),
+  );
 
   const stream = createUIMessageStream({
     execute: async ({ writer }) => {
@@ -125,7 +157,7 @@ export async function POST(req: Request) {
               meta,
             } satisfies TaskPart,
           });
-        })) as WorkerResult[];
+        }, tools)) as WorkerResult[];
         workersMs = Date.now() - workersStart;
 
         // Stage 3: synthesizer merges everything into one answer.

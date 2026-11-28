@@ -13,9 +13,11 @@ import {
   type UIMessage,
 } from "ai";
 import { resolveModelAny as resolveModel } from "@/lib/models";
-import { builtinTools } from "@/lib/tools";
-
-import { guard } from "@/lib/guard";
+import { scopedToolset } from "@/lib/tool-registry";
+import { enforceCapabilities, withToolTimeouts } from "@/lib/tool-policy";
+import { capabilitySubject, guard } from "@/lib/guard";
+import { enforceRateLimit } from "@/lib/rate-limit";
+import { principalForSession, roleOf } from "@/lib/rbac";
 export const maxDuration = 30;
 
 // POST /api/generate
@@ -24,18 +26,32 @@ export const maxDuration = 30;
 export async function POST(req: Request) {
   const denied = await secure(req);
   if (denied instanceof Response) return denied;
+  const limited = enforceRateLimit(capabilitySubject(denied), "generate", 20, 60_000);
+  if (limited) return limited;
 
   const body = await req.json();
   const model = await resolveModel(body.model);
 
+  // Tool policy is the caller's, not the module default: the raw builtin tool
+  // surface here let any signed-in viewer reach admin-class tools (`runCode`)
+  // by asking for `stream: true`, bypassing /api/chat and /api/agent.
+  const principal = principalForSession(denied);
+  const role = roleOf(denied);
+  const unified = await scopedToolset("generate", principal, role);
+  const tools = withToolTimeouts(
+    enforceCapabilities(unified.tools, unified.catalog, { subject: capabilitySubject(denied), role }),
+  );
+
   const messages = body.messages
-    ? await convertToModelMessages(body.messages as UIMessage[])
+    ? await convertToModelMessages(
+        (body.messages as UIMessage[]).filter((m) => m.role !== "system"),
+      )
     : [{ role: "user" as const, content: String(body.prompt ?? "") }];
 
   if (body.stream) {
     const result = streamText({
       model,
-      tools: builtinTools,
+      tools,
       messages,
       onError({ error }) {
         console.error("generate stream error:", error);
@@ -48,7 +64,7 @@ export async function POST(req: Request) {
 
   const result = await generateText({
     model,
-    tools: builtinTools,
+    tools,
     messages,
   });
 

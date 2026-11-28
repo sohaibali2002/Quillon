@@ -9,7 +9,7 @@ import { checkCapability } from "@/lib/capability";
 import { redactDeep, safeErrorMessage } from "@/lib/sanitize";
 import { withToolSignal } from "@/lib/tool-signal";
 import { toolVerdict } from "@/lib/tool-authority";
-import { recordPolicyReason } from "@/lib/record-policy";
+import { readPolicyReason, recordPolicyReason } from "@/lib/record-policy";
 import type { Role } from "@/lib/rbac";
 import type { ToolCatalogEntry } from "@/lib/tool-registry";
 
@@ -162,7 +162,16 @@ export function withRecordPolicy(
       continue;
     }
     if (toolVerdict(name).class === "read") {
-      out[name] = impl;
+      const read = executing.execute.bind(executing);
+      out[name] = {
+        ...executing,
+        execute: async (input: never, options: never) => {
+          const result = await read(input, options);
+          const reason = readPolicyReason(entry.connector, entry.action ?? name, result, role);
+          if (reason) throw new Error(`Record policy denied: ${reason}`);
+          return result;
+        },
+      } as unknown as ToolSet[string];
       continue;
     }
     const execute = executing.execute.bind(executing);
