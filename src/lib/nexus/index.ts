@@ -18,6 +18,7 @@ export {
 export type { RegisteredConnector, CapabilityEntry, NegotiationRequirement, NegotiationCandidate } from "./registry";
 export * from "./semantic-compiler";
 export * from "./entity-resolution";
+export * from "./graph-authority";
 export {
   ingestEvent,
   detectDrift,

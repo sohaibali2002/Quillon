@@ -41,7 +41,8 @@ write in a plain app, with an inspectable surface for every capability.
   entity resolution, bitemporal facts where the owning system always wins,
   sagas with compensation and evidence, and an authority model where an agent
   can never exceed the grant it was issued. See
-  [docs/nexus.md](docs/nexus.md) and the 9 `nx_*` tools.
+  [docs/nexus.md](docs/nexus.md), the
+  [Nexus SDK documentation](docs/nexus-sdk/README.md) and the 9 `nx_*` tools.
 - **Local LLMs** — native `ollama/*` and `local/*` model ids via the
   OpenAI-compatible protocol: Ollama, LM Studio, vLLM, llama.cpp.
 - **Enterprise** — Entra ID / any-OIDC SSO, 41 connectors with AES-256-GCM

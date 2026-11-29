@@ -16,6 +16,18 @@ import { getDb } from "@/lib/db";
 import { getOntologyType } from "./ontology";
 import { getConnector } from "./registry";
 import { similarity } from "./semantic-compiler";
+import {
+  authorizeGraphWrite,
+  canReadFact,
+  GraphWriteDeniedError,
+  normalizeAcl,
+  parseAcl,
+  recordGraphConflict,
+  TENANT_ACL,
+  type FactAcl,
+  type GraphReadContext,
+  type GraphWriteContext,
+} from "./graph-authority";
 import type { DataClassification, FactOwnership, FactSnapshot, NormalizedEntity } from "./types";
 
 export interface ResolutionMatch {
@@ -175,22 +187,64 @@ export interface FactInput {
  * field-ownership table: the owning system writes `authoritative`, everyone
  * else writes `replicated`. A conflicting authoritative value opens a
  * `conflicting` fact that reconciliation must resolve.
+ *
+ * Writing the graph is not open: the caller must present trusted ingestion or
+ * an elevated, confirmed human action. A refused attempt is recorded with the
+ * values it tried to write, so nothing is refused silently. Each stored fact
+ * keeps the access restriction of the source record it came from.
  */
-export function ingestFacts(input: FactInput): { clusterId: string; written: number } {
+export function ingestFacts(input: FactInput, ctx: GraphWriteContext): { clusterId: string; written: number } {
+  if (!ctx || typeof ctx !== "object") {
+    throw new GraphWriteDeniedError("A graph write needs an authority context.", "token_required");
+  }
   const db = getDb();
   const now = new Date().toISOString();
   const validFrom = input.validFrom ?? now;
-  const ontType = getOntologyType(input.entity.ontologyType);
+  const entity = input.entity;
+  const ontType = getOntologyType(entity.ontologyType);
+  const cluster = db
+    .prepare("SELECT ontology_type FROM nexus_clusters WHERE id = ? AND tenant_id = ?")
+    .get(input.clusterId, input.tenantId) as { ontology_type: string } | undefined;
+  if (!cluster) throw new Error("cluster not found");
+  if (cluster.ontology_type !== entity.ontologyType) {
+    throw new Error("entity type does not match the cluster's ontology type");
+  }
+
+  let authority: { authority: "ingestion" | "elevated"; actor: string };
+  try {
+    authority = authorizeGraphWrite(ctx, {
+      tenantId: input.tenantId,
+      connectorId: entity.sourceConnector,
+      now: new Date(now),
+    });
+  } catch (err) {
+    for (const [field, rawValue] of Object.entries(entity.fields)) {
+      if (rawValue === undefined || rawValue === null) continue;
+      recordGraphConflict({
+        tenantId: input.tenantId,
+        clusterId: input.clusterId,
+        field,
+        kind: "denied_write",
+        incomingValue: rawValue,
+        incomingAuthority: `${ctx.authority}:${entity.sourceConnector}`,
+        actorId: ctx.actorId,
+        detail: { reason: err instanceof Error ? err.message : String(err), connector: entity.sourceConnector },
+      });
+    }
+    throw err;
+  }
+
+  const acl: FactAcl = normalizeAcl(entity.acl, entity.sourceConnector);
   let written = 0;
 
-  for (const [field, rawValue] of Object.entries(input.entity.fields)) {
+  for (const [field, rawValue] of Object.entries(entity.fields)) {
     if (rawValue === undefined || rawValue === null) continue;
     const value = JSON.stringify(rawValue);
     const ontField = ontType?.fields[field];
     const ownerSystem = ontType?.authoritativeFields?.[field];
-    const isOwner = ownerSystem ? ownerSystem === systemForConnector(input.entity.sourceConnector) : false;
+    const isOwner = ownerSystem ? ownerSystem === systemForConnector(entity.sourceConnector) : false;
     const ownership: FactOwnership = ownerSystem ? (isOwner ? "authoritative" : "replicated") : "authoritative";
-    const classification = (ontField?.classification ?? input.entity.classification) as DataClassification;
+    const classification = (ontField?.classification ?? entity.classification) as DataClassification;
 
     // Latest current fact for this (cluster, field) — check conflicts.
     const current = db
@@ -215,20 +269,36 @@ export function ingestFacts(input: FactInput): { clusterId: string; written: num
       current.value !== value
     ) {
       // A replicating system disagrees with the authoritative system: record
-      // as a conflicting claim, never overwrite (principle 8).
+      // as a conflicting claim, never overwrite (principle 8). Both sides are
+      // kept so the disagreement stays visible after reconciliation.
+      recordGraphConflict({
+        tenantId: input.tenantId,
+        clusterId: input.clusterId,
+        field,
+        kind: "conflicting_write",
+        incomingValue: rawValue,
+        incumbentValue: safeParse(current.value),
+        incomingAuthority: entity.sourceConnector,
+        incumbentAuthority: current.authority_system,
+        actorId: ctx.actorId,
+        detail: { ownership, authority: authority.authority },
+      });
       insertFact(db, {
         tenantId: input.tenantId,
         clusterId: input.clusterId,
-        ontologyType: input.entity.ontologyType,
+        ontologyType: entity.ontologyType,
         field,
         value,
         ownership: "conflicting",
-        authoritySystem: input.entity.sourceConnector,
+        authoritySystem: entity.sourceConnector,
         classification,
         validFrom,
         transactionAt: now,
-        sourceConnector: input.entity.sourceConnector,
+        sourceConnector: entity.sourceConnector,
         confidence: input.confidence ?? 0.5,
+        acl,
+        writeAuthority: authority.authority,
+        writtenBy: authority.actor,
       });
       written += 1;
       continue;
@@ -241,16 +311,19 @@ export function ingestFacts(input: FactInput): { clusterId: string; written: num
     insertFact(db, {
       tenantId: input.tenantId,
       clusterId: input.clusterId,
-      ontologyType: input.entity.ontologyType,
+      ontologyType: entity.ontologyType,
       field,
       value,
       ownership,
-      authoritySystem: ownership === "authoritative" ? input.entity.sourceConnector : current?.authority_system ?? ownerSystem ?? input.entity.sourceConnector,
+      authoritySystem: ownership === "authoritative" ? entity.sourceConnector : current?.authority_system ?? ownerSystem ?? entity.sourceConnector,
       classification,
       validFrom,
       transactionAt: now,
-      sourceConnector: input.entity.sourceConnector,
+      sourceConnector: entity.sourceConnector,
       confidence: input.confidence ?? 1,
+      acl,
+      writeAuthority: authority.authority,
+      writtenBy: authority.actor,
     });
     written += 1;
   }
@@ -281,18 +354,23 @@ function insertFact(
     sourceConnector: string;
     confidence: number;
     sourceRef?: string;
+    acl: FactAcl;
+    writeAuthority: "ingestion" | "elevated" | "legacy";
+    writtenBy: string;
   },
 ): string {
   const id = randomUUID();
   db.prepare(
     `INSERT INTO nexus_facts (id, tenant_id, cluster_id, ontology_type, field, value, ownership,
        authority_system, classification, valid_from, valid_to, transaction_at, source_connector,
-       source_ref, confidence)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)`,
+       source_ref, confidence, acl, acl_version, write_authority, written_by)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     id, fact.tenantId, fact.clusterId, fact.ontologyType, fact.field, fact.value,
     fact.ownership, fact.authoritySystem, fact.classification, fact.validFrom,
     fact.transactionAt, fact.sourceConnector, fact.sourceRef ?? null, fact.confidence,
+    JSON.stringify(fact.acl), fact.acl.visibility === "restricted" ? 1 : 0,
+    fact.writeAuthority, fact.writtenBy,
   );
   return id;
 }
@@ -309,11 +387,22 @@ export interface FactHistory {
   confidence: number;
 }
 
-/** Time-travel read: field values as they were valid at `asOf` business time. */
-export function readFactAt(tenantId: string, clusterId: string, asOf: string): Record<string, unknown> {
+export interface ScopedRead {
+  values: Record<string, unknown>;
+  /** Fields withheld because the caller is not allowed to read them. */
+  withheld: string[];
+}
+
+/**
+ * Time-travel read (field values as they were valid at `asOf` business time),
+ * filtered per fact by the record ACL it was stored with. A field the caller
+ * may not read is omitted and listed in `withheld`: the caller learns that a
+ * restriction exists without learning the value.
+ */
+export function readFactAtScoped(ctx: GraphReadContext, clusterId: string, asOf: string): ScopedRead {
   const rows = getDb()
     .prepare(
-      `SELECT id, field, value, ownership, authority_system, valid_from, valid_to, transaction_at, confidence
+      `SELECT id, field, value, ownership, authority_system, valid_from, valid_to, transaction_at, confidence, acl
        FROM nexus_facts
        WHERE tenant_id = ? AND cluster_id = ?
          AND valid_from <= ? AND (valid_to IS NULL OR valid_to > ?)
@@ -322,44 +411,54 @@ export function readFactAt(tenantId: string, clusterId: string, asOf: string): R
          CASE ownership WHEN 'conflicting' THEN 2 WHEN 'replicated' THEN 1 ELSE 0 END ASC,
          transaction_at DESC`,
     )
-    .all(tenantId, clusterId, asOf, asOf, new Date().toISOString()) as Record<string, unknown>[];
-  const out: Record<string, unknown> = {};
+    .all(ctx.tenantId, clusterId, asOf, asOf, new Date().toISOString()) as Record<string, unknown>[];
+  const values: Record<string, unknown> = {};
+  const withheld = new Set<string>();
+  const seen = new Set<string>();
   for (const row of rows) {
     const fieldName = String(row.field);
-    if (fieldName in out) continue; // first per field = non-conflicting, newest
-    try {
-      out[fieldName] = JSON.parse(String(row.value));
-    } catch {
-      out[fieldName] = row.value;
+    if (seen.has(fieldName)) continue;
+    seen.add(fieldName);
+    if (!canReadFact(parseAcl(row.acl as string | null), ctx)) {
+      withheld.add(fieldName);
+      continue;
     }
+    values[fieldName] = safeParse(String(row.value));
   }
-  return out;
+  return { values, withheld: [...withheld] };
 }
 
-export function factHistory(tenantId: string, clusterId: string, field?: string): FactHistory[] {
+/** Values only; see readFactAtScoped for the withheld-field report. */
+export function readFactAt(ctx: GraphReadContext, clusterId: string, asOf: string): Record<string, unknown> {
+  return readFactAtScoped(ctx, clusterId, asOf).values;
+}
+
+export function factHistory(ctx: GraphReadContext, clusterId: string, field?: string): FactHistory[] {
   const clauses = ["tenant_id = ?", "cluster_id = ?"];
-  const params: unknown[] = [tenantId, clusterId];
+  const params: unknown[] = [ctx.tenantId, clusterId];
   if (field) {
     clauses.push("field = ?");
     params.push(field);
   }
   const rows = getDb()
     .prepare(
-      `SELECT id, field, value, ownership, authority_system, valid_from, valid_to, transaction_at, confidence
+      `SELECT id, field, value, ownership, authority_system, valid_from, valid_to, transaction_at, confidence, acl
        FROM nexus_facts WHERE ${clauses.join(" AND ")} ORDER BY transaction_at DESC`,
     )
     .all(...(params as never[])) as Record<string, unknown>[];
-  return rows.map((row) => ({
-    id: String(row.id),
-    field: String(row.field),
-    value: safeParse(String(row.value)),
-    ownership: String(row.ownership) as FactOwnership,
-    authoritySystem: String(row.authority_system),
-    validFrom: String(row.valid_from),
-    validTo: row.valid_to ? String(row.valid_to) : null,
-    transactionAt: String(row.transaction_at),
-    confidence: Number(row.confidence),
-  }));
+  return rows
+    .filter((row) => canReadFact(parseAcl(row.acl as string | null), ctx))
+    .map((row) => ({
+      id: String(row.id),
+      field: String(row.field),
+      value: safeParse(String(row.value)),
+      ownership: String(row.ownership) as FactOwnership,
+      authoritySystem: String(row.authority_system),
+      validFrom: String(row.valid_from),
+      validTo: row.valid_to ? String(row.valid_to) : null,
+      transactionAt: String(row.transaction_at),
+      confidence: Number(row.confidence),
+    }));
 }
 
 function safeParse(value: string): unknown {
@@ -371,15 +470,17 @@ function safeParse(value: string): unknown {
 }
 
 /** Snapshot for invariant evaluation (temporal facts flattened to the now view). */
-export function factSnapshot(tenantId: string, clusterId: string, ontologyType: string): FactSnapshot[] {
+export function factSnapshot(ctx: GraphReadContext, clusterId: string, ontologyType: string): FactSnapshot[] {
   const rows = getDb()
     .prepare(
-      `SELECT field, value, ownership, authority_system, valid_from, valid_to, classification
+      `SELECT field, value, ownership, authority_system, valid_from, valid_to, classification, acl
        FROM nexus_facts
        WHERE tenant_id = ? AND cluster_id = ? AND ontology_type = ? AND valid_to IS NULL`,
     )
-    .all(tenantId, clusterId, ontologyType) as Record<string, unknown>[];
-  return rows.map((row) => ({
+    .all(ctx.tenantId, clusterId, ontologyType) as Record<string, unknown>[];
+  return rows
+    .filter((row) => canReadFact(parseAcl(row.acl as string | null), ctx))
+    .map((row) => ({
     clusterId,
     ontologyType,
     field: String(row.field),

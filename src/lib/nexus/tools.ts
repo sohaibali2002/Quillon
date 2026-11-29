@@ -21,9 +21,19 @@ import {
   negotiate,
   planProcess,
   readFactAt,
+  readFactAtScoped,
 } from "./index";
+import type { GraphReadContext } from "./graph-authority";
 
-export function buildNexusTools(tenant: string, actorId: string, grantResolver: (permission: string) => string | null) {
+export function buildNexusTools(
+  tenant: string,
+  actorId: string,
+  grantResolver: (permission: string) => string | null,
+  roles: string[] = [],
+) {
+  // Reads are record-level: each fact carries the ACL of the record it came
+  // from, and the principal here is the calling user, never the tool argument.
+  const reader: GraphReadContext = { tenantId: tenant, actorId, roles };
   // Start the boot eagerly so tool schemas are ready before the model streams,
   // and gate every execute on it: a tool can never observe a half-registered
   // fleet (which is what made the first request of a cold process see zero
@@ -70,10 +80,14 @@ export function buildNexusTools(tenant: string, actorId: string, grantResolver: 
       asOf: z.string().optional().describe("ISO instant for a time-travel read"),
     }),
     execute: async ({ clusterId, field, asOf }) => {
+      const nowView = readFactAtScoped(reader, clusterId, new Date().toISOString());
+      const pastView = asOf ? readFactAtScoped(reader, clusterId, asOf) : null;
       return {
-        now: readFactAt(tenant, clusterId, new Date().toISOString()),
-        asOf: asOf ? readFactAt(tenant, clusterId, asOf) : undefined,
-        history: factHistory(tenant, clusterId, field),
+        now: nowView.values,
+        asOf: pastView ? pastView.values : undefined,
+        // Fields the caller may not read are named, never shown.
+        withheld: [...new Set([...nowView.withheld, ...(pastView?.withheld ?? [])])],
+        history: factHistory(reader, clusterId, field),
       };
     },
   });

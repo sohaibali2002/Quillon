@@ -94,7 +94,7 @@ export async function unifiedToolset(
     ["openrouter", buildOpenRouterTools()],
     ["memory", createMemoryTools(identity, conversationId)],
     ["forensics", buildForensicsTools(tenant, identity.owner ?? "system")],
-    ["nexus", buildNexusTools(tenant, identity.owner ?? "system", () => null)],
+    ["nexus", buildNexusTools(tenant, identity.owner ?? "system", () => null, identity.roles ?? [])],
     ["mcp", mcp.tools],
   ];
   const tools: ToolSet = {};

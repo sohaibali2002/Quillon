@@ -11,6 +11,12 @@
 import { tool, type Tool } from "ai";
 import { z } from "zod";
 import { readToken } from "./connectors";
+import {
+  ConnectorHttp,
+  ConnectorHttpError,
+  PermissionDeniedError,
+  type ConnectorLogEntry,
+} from "./connector-http";
 import { runWithTenant, tenantScope } from "./tenant-context";
 
 const BASE = "https://api.hubapi.com";
@@ -32,15 +38,26 @@ const filterSchema = z.object({
 
 export class HubSpotClient {
   private token: string;
+  private http: ConnectorHttp;
 
-  constructor(token: string) {
+  constructor(
+    token: string,
+    options: { baseUrl?: string; fetchImpl?: typeof fetch; grantedScopes?: string[]; onLog?: (e: ConnectorLogEntry) => void; sleep?: (ms: number) => Promise<void> } = {},
+  ) {
     this.token = token;
-  }
-
-  private headers(contentType?: string): Record<string, string> {
-    const h: Record<string, string> = { authorization: `Bearer ${this.token}` };
-    if (contentType) h["content-type"] = contentType;
-    return h;
+    // The governed core owns retries, rate limits and in-flight dedupe; the
+    // client owns only HubSpot's URLs and payloads.
+    this.http = new ConnectorHttp({
+      connector: "hubspot",
+      baseUrl: options.baseUrl ?? BASE,
+      grantedScopes: options.grantedScopes,
+      defaultHeaders: { authorization: `Bearer ${token}` },
+      maxAttempts: 3,
+      timeoutMs: 30_000,
+      fetchImpl: options.fetchImpl,
+      onLog: options.onLog,
+      sleep: options.sleep,
+    });
   }
 
   /** One API call. HubSpot reports failures as HTTP 4xx/5xx with an error
@@ -48,27 +65,38 @@ export class HubSpotClient {
   async request(
     method: string,
     path: string,
-    init?: { body?: unknown; query?: Record<string, string | undefined>; retry?: number },
+    init?: { body?: unknown; query?: Record<string, string | undefined>; idempotencyKey?: string },
   ): Promise<{ status: number; ok: boolean; data: unknown }> {
-    const url = new URL(`${BASE}/${path.replace(/^\/+/, "")}`);
-    for (const [k, v] of Object.entries(init?.query ?? {})) if (v !== undefined) url.searchParams.set(k, v);
-    const res = await fetch(url, {
-      method,
-      headers: this.headers(init?.body !== undefined ? "application/json" : undefined),
-      body: init?.body !== undefined ? JSON.stringify(init.body) : undefined,
-      signal: AbortSignal.timeout(30_000),
-    });
-    const data: unknown = res.status === 204 ? null : await res.json().catch(() => ({}));
-    // One retry honoring Retry-After on a rate-limit 429.
-    if (res.status === 429 && (init?.retry ?? 0) < 1) {
-      const after = Number(res.headers.get("retry-after") ?? "1");
-      await new Promise((r) => setTimeout(r, Math.min(5000, (Number.isFinite(after) ? after : 1) * 1000)));
-      return this.request(method, path, { ...init, retry: 1 });
+    try {
+      const res = await this.http.request({
+        method,
+        path,
+        query: init?.query,
+        body: init?.body,
+        idempotent: method === "GET",
+        idempotencyKey: init?.idempotencyKey,
+        operation: `${method} ${path}`,
+      });
+      const data = res.data;
+      const ok =
+        res.status < 400 &&
+        !(data && typeof data === "object" && (data as { status?: string }).status === "error");
+      return { status: res.status, ok, data };
+    } catch (err) {
+      if (err instanceof PermissionDeniedError) {
+        return { status: err.status, ok: false, data: { status: "error", category: "PERMISSION", message: err.message } };
+      }
+      if (err instanceof ConnectorHttpError) {
+        // Keep the vendor's own error body so its code (OBJECT_NOT_FOUND, …)
+        // survives; fall back to the transport message when there is none.
+        const body =
+          err.body && typeof err.body === "object" && Object.keys(err.body as object).length > 0
+            ? err.body
+            : { status: "error", category: "HTTP", message: err.message };
+        return { status: err.status, ok: false, data: body };
+      }
+      throw err;
     }
-    const ok =
-      res.ok &&
-      !(data && typeof data === "object" && (data as { status?: string }).status === "error");
-    return { status: res.status, ok, data };
   }
 
   /** Search with full paging: follows `after` up to maxResults. */

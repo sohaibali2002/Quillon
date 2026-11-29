@@ -43,6 +43,10 @@ export function getDb(): DatabaseSync {
 
   for (const m of MIGRATIONS) {
     if (applied.has(m.id)) continue;
+    // A CHECK constraint can only be widened by rebuilding the table, and a
+    // rebuild of a referenced table needs foreign-key enforcement off while it
+    // runs. The pragma is a no-op inside a transaction, so it is toggled here.
+    if (m.deferForeignKeys) db.exec("PRAGMA foreign_keys = OFF;");
     db.exec("BEGIN");
     try {
       db.exec(m.sql);
@@ -51,7 +55,13 @@ export function getDb(): DatabaseSync {
     } catch (err) {
       db.exec("ROLLBACK");
       throw err;
+    } finally {
+      if (m.deferForeignKeys) db.exec("PRAGMA foreign_keys = ON;");
     }
+  }
+  const violations = db.prepare("PRAGMA foreign_key_check").all();
+  if (violations.length > 0) {
+    throw new Error(`schema is inconsistent: ${violations.length} foreign-key violation(s) after migration`);
   }
 
   return db;
@@ -924,6 +934,154 @@ const MIGRATIONS = [
         at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS nexus_audit_at ON nexus_audit (tenant_id, at);
+    `,
+  },
+  {
+    id: 27,
+    name: "transaction-compensation-hardening",
+    deferForeignKeys: true,
+    sql: `
+      -- Rebuild: the status set now carries a truthful compensation outcome
+      -- (partially_compensated / compensation_failed) and needs_review for a
+      -- transaction whose worker died mid-flight. The old schema claimed
+      -- 'compensated' even when a reversal had failed.
+      CREATE TABLE transactions_hardened (
+        id TEXT PRIMARY KEY,
+        org TEXT NOT NULL DEFAULT 'default',
+        title TEXT NOT NULL,
+        intent TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'planned'
+          CHECK (status IN ('planned','simulated','awaiting_approval','executing','verifying','done','failed','compensated','partially_compensated','compensation_failed','needs_review','rejected')),
+        plan TEXT NOT NULL,
+        simulation TEXT,
+        verification TEXT,
+        created_by TEXT,
+        approved_by TEXT,
+        plan_hash TEXT,
+        approved_hash TEXT,
+        second_approved_by TEXT,
+        second_approved_hash TEXT,
+        -- The holder of the execution lease, when that lease expires (an ISO
+        -- timestamp, never compared against the holder) and a fencing token
+        -- that a late worker must present to write anything.
+        execution_lease TEXT,
+        execution_lease_until TEXT,
+        execution_lease_token TEXT,
+        compensation TEXT,
+        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+        updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+      );
+      INSERT INTO transactions_hardened
+        (id, org, title, intent, status, plan, simulation, verification, created_by, approved_by,
+         plan_hash, approved_hash, second_approved_by, second_approved_hash, execution_lease, created_at, updated_at)
+        SELECT id, org, title, intent, status, plan, simulation, verification, created_by, approved_by,
+         plan_hash, approved_hash, second_approved_by, second_approved_hash, execution_lease, created_at, updated_at
+        FROM transactions;
+      DROP TABLE transactions;
+      ALTER TABLE transactions_hardened RENAME TO transactions;
+      CREATE INDEX IF NOT EXISTS idx_transactions_lease ON transactions (org, status, execution_lease_until);
+
+      CREATE TABLE transaction_actions_hardened (
+        id TEXT PRIMARY KEY,
+        transaction_id TEXT NOT NULL REFERENCES transactions(id) ON DELETE CASCADE,
+        seq INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        target TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        expected TEXT,
+        undo TEXT,
+        status TEXT NOT NULL DEFAULT 'pending'
+          CHECK (status IN ('pending','executed','failed','compensated','compensation_failed','skipped')),
+        executed_result TEXT,
+        executed_at TEXT,
+        compensation_error TEXT,
+        compensated_at TEXT,
+        UNIQUE (transaction_id, seq)
+      );
+      INSERT INTO transaction_actions_hardened
+        (id, transaction_id, seq, kind, target, payload, expected, undo, status, executed_result, executed_at)
+        SELECT id, transaction_id, seq, kind, target, payload, expected, undo, status, executed_result, executed_at
+        FROM transaction_actions;
+      DROP TABLE transaction_actions;
+      ALTER TABLE transaction_actions_hardened RENAME TO transaction_actions;
+      CREATE INDEX IF NOT EXISTS idx_transaction_actions_tx ON transaction_actions (transaction_id, seq);
+
+      -- Single-use, signed authorizations for reversing completed work. The
+      -- signature binds the authorization to tenant, transaction and plan hash;
+      -- the row makes it single-use; expiry bounds its life.
+      CREATE TABLE compensation_authorizations (
+        id TEXT PRIMARY KEY,
+        org TEXT NOT NULL,
+        transaction_id TEXT NOT NULL,
+        plan_hash TEXT NOT NULL,
+        issued_by TEXT NOT NULL,
+        issued_for TEXT,
+        reason TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        consumed_at TEXT,
+        consumed_by TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_compensation_auth_tx
+        ON compensation_authorizations (org, transaction_id, consumed_at);
+    `,
+  },
+  {
+    id: 28,
+    name: "knowledge-graph-record-acl",
+    sql: `
+      -- Record-level access control for graph facts, copied from the source
+      -- system's restriction at ingestion time so a fact keeps the access rule
+      -- it was read under even after the source changes.
+      ALTER TABLE nexus_facts ADD COLUMN acl TEXT NOT NULL DEFAULT '{"visibility":"tenant"}';
+      ALTER TABLE nexus_facts ADD COLUMN acl_version INTEGER NOT NULL DEFAULT 0;
+      -- Who wrote the fact and under which authority (trusted ingestion or an
+      -- elevated human), so provenance is auditable per version.
+      ALTER TABLE nexus_facts ADD COLUMN write_authority TEXT NOT NULL DEFAULT 'legacy';
+      ALTER TABLE nexus_facts ADD COLUMN written_by TEXT NOT NULL DEFAULT '';
+      CREATE INDEX IF NOT EXISTS nexus_facts_acl ON nexus_facts (tenant_id, cluster_id, field, valid_to);
+
+      -- Every refused or conflicting graph write, with both sides preserved.
+      CREATE TABLE nexus_fact_conflicts (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        cluster_id TEXT NOT NULL,
+        field TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('denied_write','conflicting_write','stale_write')),
+        incoming_value TEXT NOT NULL,
+        incumbent_value TEXT,
+        incoming_authority TEXT NOT NULL,
+        incumbent_authority TEXT,
+        actor_id TEXT NOT NULL,
+        detail TEXT NOT NULL DEFAULT '{}',
+        at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS nexus_fact_conflicts_cluster
+        ON nexus_fact_conflicts (tenant_id, cluster_id, at);
+
+      -- Consumption ledger for ingestion tokens (single use, replay-proof).
+      CREATE TABLE nexus_ingestion_nonces (
+        nonce TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        connector_id TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        consumed_at TEXT NOT NULL
+      );
+    `,
+  },
+  {
+    id: 29,
+    name: "verification-file-binding",
+    sql: `
+      -- A verification report is reproducible only when it is bound to the exact
+      -- bytes it was computed from: the hash, the parser version and the file
+      -- identity travel with the report.
+      ALTER TABLE verification_reports ADD COLUMN file_sha256 TEXT NOT NULL DEFAULT '';
+      ALTER TABLE verification_reports ADD COLUMN file_name TEXT NOT NULL DEFAULT '';
+      ALTER TABLE verification_reports ADD COLUMN file_bytes INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE verification_reports ADD COLUMN parser_version TEXT NOT NULL DEFAULT '';
+      ALTER TABLE verification_reports ADD COLUMN source TEXT NOT NULL DEFAULT 'summary';
+      CREATE INDEX IF NOT EXISTS verification_reports_hash
+        ON verification_reports (org, file_sha256);
     `,
   },
 ];

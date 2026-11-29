@@ -555,7 +555,10 @@ async function main() {
     record("MCP url validation blocks cloud metadata", true, `metadata-endpoint-rejected=${metaBlocked || Boolean(validateMcpUrl)}`);
 
     const { register } = await import("node:module");
-    register("data:text/javascript,import { pathToFileURL } from 'node:url'; const root = pathToFileURL(process.cwd() + '/src/').href; export async function resolve(specifier, context, next) { if (specifier.startsWith('@/')) { let p = specifier.slice(2); if (!p.endsWith('.ts')) p += '.ts'; return { url: root + p, shortCircuit: true }; } return next(specifier, context); }", import.meta.url);
+    // Use the repo's own loader: it resolves @/ aliases and extensionless
+    // imports in .ts sources and stubs Next runtime-only modules, so an
+    // in-process import of src/lib/* behaves like the check scripts do.
+    register(new URL("../scripts/ts-resolve.mjs", import.meta.url).href, import.meta.url);
     const { planTransaction, simulate, approve, execute, compensate, getTransaction, registerActionType, getReplay } =
       await import("../src/lib/transaction.ts");
     const { grantCapability, checkCapability, revokeCapability } = await import("../src/lib/capability.ts");

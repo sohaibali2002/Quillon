@@ -30,12 +30,26 @@ function overall(checks: Check[]): Check["verdict"] {
   return "pass";
 }
 
-export function saveReport(targetKind: VerificationReport["targetKind"], targetName: string, checks: Check[], org = "default"): VerificationReport {
+export function saveReport(
+  targetKind: VerificationReport["targetKind"],
+  targetName: string,
+  checks: Check[],
+  org = "default",
+  binding: { sha256?: string; bytes?: number; parserVersion?: string; source?: string } = {},
+): VerificationReport {
   const id = randomUUID();
   const verdict = overall(checks);
   getDb()
-    .prepare("INSERT INTO verification_reports (id, org, target_kind, target_name, verdict, checks) VALUES (?, ?, ?, ?, ?, ?)")
-    .run(id, org, targetKind, targetName, verdict, JSON.stringify(checks));
+    .prepare(
+      `INSERT INTO verification_reports
+        (id, org, target_kind, target_name, verdict, checks, file_sha256, file_name, file_bytes, parser_version, source)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .run(
+      id, org, targetKind, targetName, verdict, JSON.stringify(checks),
+      binding.sha256 ?? "", binding.sha256 ? targetName : "",
+      binding.bytes ?? 0, binding.parserVersion ?? "", binding.source ?? "summary",
+    );
   return { id, targetKind, targetName, verdict, checks, created_at: new Date().toISOString() };
 }
 
@@ -214,4 +228,70 @@ export function verifyDocument(doc: DocSummary): Check[] {
     locations: years,
   });
   return checks;
+}
+
+// --- Reproducible file verification -------------------------------------------
+
+export interface FileVerification {
+  report: VerificationReport;
+  file: { name: string; bytes: number; sha256: string; parserVersion: string };
+}
+
+/**
+ * Verify an uploaded file from its own bytes: parse server-side, run the checks
+ * for its kind, and bind the report to the SHA-256 of the parsed bytes. Two runs
+ * over the same bytes produce the same checks and the same hash, which is what
+ * makes the report reproducible evidence rather than a claim.
+ */
+export async function verifyFile(input: {
+  org: string;
+  actor: string;
+  name: string;
+  bytes: Buffer;
+}): Promise<FileVerification> {
+  const { parseDocument, PARSER_VERSION, sha256, reportKind } = await import("@/lib/verify-parse");
+  const parsed = await parseDocument(input.name, input.bytes);
+  const hash = sha256(input.bytes);
+  let checks: Check[];
+  if (parsed.kind === "xlsx") {
+    checks = verifySpreadsheet(parsed.sheets);
+    if (Object.keys(parsed.formulaColumns).length > 0) checks.push(...verifyFormulaConsistency(parsed.formulaColumns));
+  } else if (parsed.kind === "pptx") {
+    checks = verifyDeck(parsed.deck);
+  } else {
+    checks = verifyDocument(parsed.doc);
+  }
+  const report = saveReport(reportKind(parsed), input.name, checks, input.org, {
+    sha256: hash,
+    bytes: input.bytes.length,
+    parserVersion: PARSER_VERSION,
+    source: "file",
+  });
+  return { report, file: { name: input.name, bytes: input.bytes.length, sha256: hash, parserVersion: PARSER_VERSION } };
+}
+
+/** One stored report with its file binding, scoped to the tenant (fail closed). */
+export function getReport(org: string | undefined, id: string) {
+  if (!org?.trim()) return null;
+  const row = getDb()
+    .prepare("SELECT * FROM verification_reports WHERE id = ? AND org = ?")
+    .get(id, org.trim()) as Record<string, unknown> | undefined;
+  if (!row) return null;
+  return {
+    id: String(row.id),
+    targetKind: String(row.target_kind),
+    targetName: String(row.target_name),
+    verdict: String(row.verdict),
+    checks: JSON.parse(String(row.checks)) as Check[],
+    created_at: String(row.created_at),
+    file: {
+      name: String(row.file_name ?? ""),
+      bytes: Number(row.file_bytes ?? 0),
+      sha256: String(row.file_sha256 ?? ""),
+      parserVersion: String(row.parser_version ?? ""),
+      source: String(row.source ?? "summary"),
+    },
+    // A report bound to nothing cannot be reproduced: say so rather than imply it.
+    reproducible: Boolean(row.file_sha256),
+  };
 }

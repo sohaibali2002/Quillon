@@ -13,9 +13,10 @@
 // intent, actions, payloads): changing the plan after approval invalidates it.
 // High-impact plans need two distinct approvers, neither of them the maker, and
 // execution is claimed atomically so two workers cannot run the same plan.
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { getDb } from "@/lib/db";
 import { roleOf } from "@/lib/rbac";
+import { requireSecret } from "@/lib/guard";
 
 export interface PlannedAction {
   kind: string;
@@ -50,7 +51,33 @@ export function listActionTypes(): string[] {
 export interface TxAction extends PlannedAction {
   id: string;
   seq: number;
-  status: "pending" | "executed" | "failed" | "compensated" | "skipped";
+  status: "pending" | "executed" | "failed" | "compensated" | "compensation_failed" | "skipped";
+  /** Why the reversal of this action failed, when it did. */
+  compensationError?: string;
+}
+
+/**
+ * The honest outcome of a reversal attempt.
+ *
+ * - `complete`  every executed action was undone (or nothing had to be).
+ * - `partial`   some were undone and some were not (no undo, or the undo threw).
+ * - `failed`    nothing that had executed could be undone.
+ */
+export type CompensationOutcome = "complete" | "partial" | "failed";
+
+export interface CompensationReport {
+  outcome: CompensationOutcome;
+  /** Transaction status this outcome maps to. Never ahead of reality. */
+  status: "compensated" | "partially_compensated" | "compensation_failed";
+  compensated: string[];
+  skipped: string[];
+  failed: { action: string; error: string }[];
+  irreversible: number;
+  at: string;
+  requested_by: string | null;
+  authorized_by: string | null;
+  authorization_id: string | null;
+  reason: string | null;
 }
 
 export interface Transaction {
@@ -66,10 +93,15 @@ export interface Transaction {
   requires_second_approval: boolean;
   status:
     | "planned" | "simulated" | "awaiting_approval" | "executing"
-    | "verifying" | "done" | "failed" | "compensated" | "rejected";
+    | "verifying" | "done" | "failed" | "compensated" | "partially_compensated"
+    | "compensation_failed" | "needs_review" | "rejected";
   actions: TxAction[];
   simulation: unknown;
   verification: unknown;
+  /** Last reversal attempt, in full. Null until something was reversed. */
+  compensation: CompensationReport | null;
+  /** Lease holder and its real expiry, for recovery of a crashed worker. */
+  lease: { holder: string; until: string } | null;
   created_at: string;
 }
 
@@ -140,7 +172,11 @@ function rowToTx(row: Record<string, unknown>): Transaction {
     payload: JSON.parse(String(a.payload)),
     expected: (a.expected as string | null) ?? undefined,
     status: a.status as TxAction["status"],
+    ...(a.compensation_error ? { compensationError: String(a.compensation_error) } : {}),
   }));
+  const compensation = row.compensation ? (JSON.parse(String(row.compensation)) as CompensationReport) : null;
+  const holder = (row.execution_lease as string | null) ?? null;
+  const until = (row.execution_lease_until as string | null) ?? null;
   return {
     id: String(row.id),
     org: String(row.org),
@@ -155,6 +191,8 @@ function rowToTx(row: Record<string, unknown>): Transaction {
     status: row.status as Transaction["status"],
     simulation: row.simulation ? JSON.parse(String(row.simulation)) : null,
     verification: row.verification ? JSON.parse(String(row.verification)) : null,
+    compensation: compensation && typeof compensation === "object" ? compensation : null,
+    lease: holder && until ? { holder, until } : null,
     created_at: String(row.created_at),
     actions,
   };
@@ -333,22 +371,245 @@ export function approve(scope: TxScope, id: string, approved: boolean): Transact
 // Long enough for a slow connector call, short enough that a crashed worker does
 // not block a plan forever.
 const LEASE_MS = 5 * 60_000;
+/** A reversal authorization is short-lived: minted to run now, not later. */
+const COMPENSATION_AUTH_TTL_MS = 10 * 60_000;
+const MIN_REASON_LENGTH = 8;
 
-/** Atomically take the execution lease; false when someone else holds it. */
-function claimExecution(tenant: string, id: string, holder: string): boolean {
-  const staleBefore = new Date(Date.now() - LEASE_MS).toISOString();
+/** A worker that no longer owns the lease tried to write: its work is void. */
+export class LeaseLostError extends Error {
+  constructor(message = "The execution lease for this transaction was lost to another worker.") {
+    super(message);
+    this.name = "LeaseLostError";
+  }
+}
+
+/** Intent is required before completed work is reversed; the reason is audited. */
+export class CompensationNotAuthorizedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "CompensationNotAuthorizedError";
+  }
+}
+
+interface Lease {
+  holder: string;
+  token: string;
+  until: string;
+}
+
+function compensationSecret(): string {
+  // A dedicated key so rotating the session or connector secret does not
+  // silently invalidate live reversal authorizations, and vice versa.
+  return requireSecret("QUILLON_COMPENSATION_SECRET", [
+    process.env.QUILLON_COMPENSATION_SECRET,
+    "quillon-compensation-default",
+  ]);
+}
+
+function authorizationSignature(fields: {
+  id: string;
+  org: string;
+  transactionId: string;
+  planHash: string;
+  expiresAt: string;
+}): string {
+  return createHmac("sha256", compensationSecret())
+    .update([fields.id, fields.org, fields.transactionId, fields.planHash, fields.expiresAt].join("\n"))
+    .digest("base64url");
+}
+
+/**
+ * Mint a single-use authorization to reverse one transaction's completed work.
+ *
+ * Only an admin may mint one, the plan hash is bound into the signature, and the
+ * token expires. Reversing work is never something an agent can do by itself:
+ * the token is a human decision, and the row records who made it and why.
+ */
+export function mintCompensationAuthorization(
+  scope: TxScope,
+  txId: string,
+  reason: string,
+  options: { ttlMs?: number; now?: Date } = {},
+): { authorization: string; id: string; expires_at: string } {
+  const who = normaliseScope(scope);
+  if (roleOf(who) !== "admin") {
+    throw new CompensationNotAuthorizedError("Only an admin can authorize reversing completed work.");
+  }
+  const why = reason?.trim() ?? "";
+  if (why.length < MIN_REASON_LENGTH) {
+    throw new CompensationNotAuthorizedError(
+      `A reversal needs a written reason of at least ${MIN_REASON_LENGTH} characters.`,
+    );
+  }
+  const tx = getTransaction(who, txId);
+  if (!tx) throw new Error("Unknown transaction.");
+  assertPlanIntact(tx);
+  const id = randomUUID();
+  const expiresAt = new Date((options.now ?? new Date()).getTime() + (options.ttlMs ?? COMPENSATION_AUTH_TTL_MS)).toISOString();
+  getDb()
+    .prepare(
+      "INSERT INTO compensation_authorizations (id, org, transaction_id, plan_hash, issued_by, issued_for, reason, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .run(id, who.tenant, tx.id, tx.plan_hash!, who.actor, tx.id, why, expiresAt);
+  const signature = authorizationSignature({
+    id,
+    org: who.tenant,
+    transactionId: tx.id,
+    planHash: tx.plan_hash!,
+    expiresAt,
+  });
+  return { authorization: `cmp.${id}.${signature}`, id, expires_at: expiresAt };
+}
+
+/**
+ * Consume an authorization atomically: signature verified with a constant-time
+ * compare, bound to this tenant, transaction and plan, unexpired, unused. The
+ * UPDATE that marks it used is the same statement that proves it was unused, so
+ * two concurrent reversals cannot both pass.
+ */
+function consumeCompensationAuthorization(
+  who: { tenant: string; actor: string },
+  tx: Transaction,
+  authorization: string,
+  now: Date,
+): { id: string; issued_by: string; reason: string } {
+  const parts = authorization?.split(".") ?? [];
+  if (parts.length !== 3 || parts[0] !== "cmp") {
+    throw new CompensationNotAuthorizedError("A signed compensation authorization is required.");
+  }
+  const [, id, signature] = parts;
+  const row = getDb()
+    .prepare(
+      "SELECT id, org, transaction_id, plan_hash, issued_by, reason, expires_at, consumed_at FROM compensation_authorizations WHERE id = ?",
+    )
+    .get(id) as Record<string, unknown> | undefined;
+  if (!row) throw new CompensationNotAuthorizedError("Unknown compensation authorization.");
+  const expected = authorizationSignature({
+    id: String(row.id),
+    org: String(row.org),
+    transactionId: String(row.transaction_id),
+    planHash: String(row.plan_hash),
+    expiresAt: String(row.expires_at),
+  });
+  const given = Buffer.from(signature);
+  const want = Buffer.from(expected);
+  if (given.length !== want.length || !timingSafeEqual(given, want)) {
+    throw new CompensationNotAuthorizedError("Compensation authorization signature does not verify.");
+  }
+  if (String(row.org) !== who.tenant) {
+    throw new CompensationNotAuthorizedError("Compensation authorization belongs to another tenant.");
+  }
+  if (String(row.transaction_id) !== tx.id || String(row.plan_hash) !== tx.plan_hash) {
+    throw new CompensationNotAuthorizedError("Compensation authorization does not cover this transaction and plan.");
+  }
+  if (row.consumed_at) throw new CompensationNotAuthorizedError("Compensation authorization was already used.");
+  if (Date.parse(String(row.expires_at)) <= now.getTime()) {
+    throw new CompensationNotAuthorizedError("Compensation authorization has expired.");
+  }
+  const changes = getDb()
+    .prepare("UPDATE compensation_authorizations SET consumed_at=?, consumed_by=? WHERE id=? AND consumed_at IS NULL")
+    .run(now.toISOString(), who.actor, id).changes;
+  if (Number(changes) !== 1) throw new CompensationNotAuthorizedError("Compensation authorization was already used.");
+  return { id: String(row.id), issued_by: String(row.issued_by), reason: String(row.reason) };
+}
+
+/**
+ * Atomically take an execution (or compensation) lease. The stored holder is
+ * never compared with a timestamp: expiry is its own column. Returns the lease
+ * with its fencing token, or null when a live lease is already held.
+ */
+function claimExecution(
+  tenant: string,
+  id: string,
+  holder: string,
+  statuses: string[],
+  now: Date,
+  ttlMs = LEASE_MS,
+): Lease | null {
+  const token = randomUUID();
+  const until = new Date(now.getTime() + ttlMs).toISOString();
+  const placeholders = statuses.map(() => "?").join(",");
   const changes = getDb()
     .prepare(
-      "UPDATE transactions SET execution_lease=?, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND org=? AND status='executing' AND (execution_lease IS NULL OR execution_lease < ?)",
+      `UPDATE transactions SET execution_lease=?, execution_lease_token=?, execution_lease_until=?, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+       WHERE id=? AND org=? AND status IN (${placeholders})
+         AND (execution_lease_until IS NULL OR execution_lease_until <= ?)`,
     )
-    .run(holder, id, tenant, staleBefore).changes;
+    .run(holder, token, until, id, tenant, ...statuses, now.toISOString()).changes;
+  return Number(changes) === 1 ? { holder, token, until } : null;
+}
+
+/** Extend a lease; false when the token no longer fences (another worker took over). */
+export function renewExecutionLease(tenant: string, id: string, lease: Lease, now = new Date()): boolean {
+  const changes = getDb()
+    .prepare("UPDATE transactions SET execution_lease_until=? WHERE id=? AND org=? AND execution_lease_token=?")
+    .run(new Date(now.getTime() + LEASE_MS).toISOString(), id, tenant, lease.token).changes;
   return Number(changes) === 1;
 }
 
-function releaseExecution(tenant: string, id: string, holder: string): void {
+function releaseExecution(tenant: string, id: string, lease: Lease): void {
   getDb()
-    .prepare("UPDATE transactions SET execution_lease=NULL WHERE id=? AND org=? AND execution_lease=?")
-    .run(id, tenant, holder);
+    .prepare(
+      "UPDATE transactions SET execution_lease=NULL, execution_lease_token=NULL, execution_lease_until=NULL WHERE id=? AND org=? AND execution_lease_token=?",
+    )
+    .run(id, tenant, lease.token);
+}
+
+/**
+ * A fenced write: it only lands while this worker still holds the lease. A
+ * worker that stalled past its lease cannot overwrite the newer worker's state.
+ */
+function fencedWrite(tenant: string, id: string, lease: Lease, sql: string, ...params: unknown[]): void {
+  const changes = getDb()
+    .prepare(`${sql} AND execution_lease_token=?`)
+    .run(...(params as never[]), lease.token).changes;
+  if (Number(changes) !== 1) throw new LeaseLostError();
+}
+
+/**
+ * Recover transactions whose execution lease expired (the worker crashed).
+ *
+ * - nothing executed yet: the lease is cleared and the plan is runnable again.
+ * - work had already run: replaying it could double a side effect, so the
+ *   transaction becomes `needs_review` for a human to inspect and reverse.
+ */
+export function recoverStaleExecutions(
+  scope: { tenant: string } | null,
+  options: { now?: Date } = {},
+): { recovered: { id: string; outcome: "released" | "needs_review" }[] } {
+  const now = (options.now ?? new Date()).toISOString();
+  const db = getDb();
+  const rows = (
+    scope
+      ? db
+          .prepare(
+            "SELECT id, org FROM transactions WHERE org=? AND status='executing' AND execution_lease_until IS NOT NULL AND execution_lease_until <= ?",
+          )
+          .all(scope.tenant, now)
+      : db
+          .prepare(
+            "SELECT id, org FROM transactions WHERE status='executing' AND execution_lease_until IS NOT NULL AND execution_lease_until <= ?",
+          )
+          .all(now)
+  ) as { id: string; org: string }[];
+  const recovered: { id: string; outcome: "released" | "needs_review" }[] = [];
+  for (const row of rows) {
+    const executed = db
+      .prepare("SELECT COUNT(*) AS n FROM transaction_actions WHERE transaction_id=? AND status IN ('executed','compensation_failed')")
+      .get(row.id) as { n: number };
+    const workRan = Number(executed.n) > 0;
+    const changes = db
+      .prepare(
+        `UPDATE transactions SET status=?, execution_lease=NULL, execution_lease_token=NULL, execution_lease_until=NULL,
+         updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+         WHERE id=? AND org=? AND status='executing' AND execution_lease_until IS NOT NULL AND execution_lease_until <= ?`,
+      )
+      .run(workRan ? "needs_review" : "executing", row.id, row.org, now).changes;
+    if (Number(changes) !== 1) continue;
+    replay(row.id, "lease_recovered", { outcome: workRan ? "needs_review" : "released", at: now });
+    recovered.push({ id: row.id, outcome: workRan ? "needs_review" : "released" });
+  }
+  return { recovered };
 }
 
 // Execute approved actions in order, verifying each; on failure, compensate
@@ -367,8 +628,8 @@ export async function execute(scope: TxScope, id: string): Promise<Transaction> 
   if (tx.requires_second_approval && (!tx.second_approved_by || tx.second_approved_by === tx.approved_by)) {
     throw new Error("Dual approval is required before this transaction can execute.");
   }
-  const holder = `${who.actor}:${randomUUID()}`;
-  if (!claimExecution(who.tenant, id, holder)) {
+  const lease = claimExecution(who.tenant, id, `${who.actor}:${randomUUID()}`, ["executing"], new Date());
+  if (!lease) {
     throw new Error("Transaction is already being executed by another worker.");
   }
   try {
@@ -380,6 +641,7 @@ export async function execute(scope: TxScope, id: string): Promise<Transaction> 
       if (!impl) throw new Error(`No implementation registered for action kind "${a.kind}".`);
       try {
         const result = await impl.execute(a.payload);
+        if (!renewExecutionLease(who.tenant, id, lease)) throw new LeaseLostError();
         executed.push({ a, result });
         db.prepare("UPDATE transaction_actions SET status='executed', executed_result=?, executed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?")
           .run(JSON.stringify(result ?? null), a.id);
@@ -388,8 +650,24 @@ export async function execute(scope: TxScope, id: string): Promise<Transaction> 
         const message = err instanceof Error ? err.message : String(err);
         db.prepare("UPDATE transaction_actions SET status='failed' WHERE id=?").run(a.id);
         replay(id, "execute_failed", { action: a.id, error: message });
-        await compensate(who, id);
-        db.prepare("UPDATE transactions SET status='failed', updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND org=?").run(id, who.tenant);
+        const report = await reverseExecution(who, id, lease, {
+          requestedBy: who.actor,
+          authorizedBy: null,
+          authorizationId: null,
+          reason: null,
+        });
+        // The action failed; the status says honestly whether the rollback did.
+        const status = report.outcome === "complete" ? "failed" : report.status;
+        fencedWrite(
+          who.tenant,
+          id,
+          lease,
+          "UPDATE transactions SET status=?, compensation=?, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND org=?",
+          status,
+          JSON.stringify(report),
+          id,
+          who.tenant,
+        );
         return getTransaction(who, id)!;
       }
     }
@@ -402,53 +680,177 @@ export async function execute(scope: TxScope, id: string): Promise<Transaction> 
       replay(id, "verify", { action: a.id, ok });
     }
     const allOk = checks.every((c) => c.ok);
-    db.prepare("UPDATE transactions SET status=?, verification=?, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND org=?")
-      .run(allOk ? "done" : "verifying", JSON.stringify(checks), id, who.tenant);
+    fencedWrite(
+      who.tenant,
+      id,
+      lease,
+      "UPDATE transactions SET status=?, verification=?, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND org=?",
+      allOk ? "done" : "verifying",
+      JSON.stringify(checks),
+      id,
+      who.tenant,
+    );
     return getTransaction(who, id)!;
   } finally {
-    releaseExecution(who.tenant, id, holder);
+    releaseExecution(who.tenant, id, lease);
   }
 }
 
-// Compensation: undo executed actions in reverse order. Best-effort per action;
-// actions without an undo are marked skipped (they were flagged irreversible).
-export async function compensate(scope: TxScope, id: string): Promise<Transaction> {
-  const who = normaliseScope(scope);
+interface ReverseOptions {
+  requestedBy: string | null;
+  authorizedBy: string | null;
+  authorizationId: string | null;
+  reason: string | null;
+}
+
+/**
+ * The reversal itself: undo executed actions in reverse order and report exactly
+ * what happened. Every executed action ends `compensated` or
+ * `compensation_failed` (only an executed action with no undo becomes
+ * `skipped`, which is an irreversible effect and never counts as undone).
+ */
+async function reverseExecution(
+  who: { tenant: string; actor: string },
+  id: string,
+  lease: Lease,
+  options: ReverseOptions,
+): Promise<CompensationReport> {
   const tx = getTransaction(who, id);
   if (!tx) throw new Error("Unknown transaction.");
-  if (!["executing", "verifying", "done", "failed"].includes(tx.status)) {
-    throw new Error(`Cannot compensate a transaction in status ${tx.status}.`);
-  }
-  assertPlanIntact(tx);
-  const executed = tx.actions.filter((a) => a.status === "executed").reverse();
+  const db = getDb();
+  const compensated: string[] = [];
+  const skipped: string[] = [];
+  const failed: { action: string; error: string }[] = [];
+  let irreversible = 0;
+  const executed = tx.actions.filter((a) => a.status === "executed" || a.status === "compensation_failed").reverse();
   for (const a of executed) {
     const impl = actionTypes.get(a.kind);
     let result: unknown = null;
     try {
       result = JSON.parse(
         String(
-          (getDb().prepare("SELECT executed_result FROM transaction_actions WHERE id=?").get(a.id) as { executed_result: string | null }).executed_result ?? "null",
+          (db.prepare("SELECT executed_result FROM transaction_actions WHERE id=?").get(a.id) as { executed_result: string | null }).executed_result ?? "null",
         ),
       );
     } catch {
       // keep null result
     }
     if (!impl?.undo) {
-      getDb().prepare("UPDATE transaction_actions SET status='skipped' WHERE id=?").run(a.id);
+      irreversible++;
+      skipped.push(a.id);
+      db.prepare("UPDATE transaction_actions SET status='skipped', compensation_error=? WHERE id=?").run(
+        "no undo registered: the effect is irreversible by design",
+        a.id,
+      );
       replay(id, "compensate_skipped", { action: a.id, reason: "no undo registered" });
       continue;
     }
     try {
       await impl.undo(a.payload, result);
-      getDb().prepare("UPDATE transaction_actions SET status='compensated' WHERE id=?").run(a.id);
+      if (!renewExecutionLease(who.tenant, id, lease)) throw new LeaseLostError();
+      db.prepare("UPDATE transaction_actions SET status='compensated', compensation_error=NULL, compensated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?")
+        .run(a.id);
+      compensated.push(a.id);
       replay(id, "compensate", { action: a.id });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
+      if (err instanceof LeaseLostError) throw err;
+      db.prepare("UPDATE transaction_actions SET status='compensation_failed', compensation_error=? WHERE id=?").run(message, a.id);
+      failed.push({ action: a.id, error: message });
       replay(id, "compensate_failed", { action: a.id, error: message });
     }
   }
-  getDb()
-    .prepare("UPDATE transactions SET status='compensated', execution_lease=NULL, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND org=?")
-    .run(id, who.tenant);
-  return getTransaction(who, id)!;
+  const outcome: CompensationOutcome =
+    executed.length === 0 ? "complete" : failed.length === 0 && skipped.length === 0
+      ? "complete"
+      : compensated.length === 0
+        ? "failed"
+        : "partial";
+  const status: CompensationReport["status"] =
+    outcome === "complete" ? "compensated" : outcome === "partial" ? "partially_compensated" : "compensation_failed";
+  return {
+    outcome,
+    status,
+    compensated,
+    skipped,
+    failed,
+    irreversible,
+    at: new Date().toISOString(),
+    requested_by: options.requestedBy,
+    authorized_by: options.authorizedBy,
+    authorization_id: options.authorizationId,
+    reason: options.reason,
+  };
+}
+
+export interface CompensateOptions {
+  /** Why the completed work must be reversed. Required and audited. */
+  reason: string;
+  /** Single-use token from mintCompensationAuthorization(). Required. */
+  authorization: string;
+  now?: Date;
+}
+
+/**
+ * Reverse completed work. This is a human administrative action, not something
+ * an agent may do: it needs an admin role, a written reason, and a signed
+ * single-use authorization bound to this transaction's plan. The reversal runs
+ * under a lease so two operators cannot reverse the same work twice, and the
+ * resulting status states truthfully whether every effect was undone.
+ */
+export async function compensate(scope: TxScope, id: string, options: CompensateOptions): Promise<Transaction> {
+  const who = normaliseScope(scope);
+  const now = options.now ?? new Date();
+  if (roleOf(who) !== "admin") {
+    throw new CompensationNotAuthorizedError("Only an admin can reverse completed work.");
+  }
+  const why = options.reason?.trim() ?? "";
+  if (why.length < MIN_REASON_LENGTH) {
+    throw new CompensationNotAuthorizedError(
+      `A reversal needs a written reason of at least ${MIN_REASON_LENGTH} characters.`,
+    );
+  }
+  const tx = getTransaction(who, id);
+  if (!tx) throw new Error("Unknown transaction.");
+  if (!["executing", "verifying", "done", "failed", "needs_review", "partially_compensated", "compensation_failed"].includes(tx.status)) {
+    throw new Error(`Cannot compensate a transaction in status ${tx.status}.`);
+  }
+  assertPlanIntact(tx);
+  const auth = consumeCompensationAuthorization(who, tx, options.authorization, now);
+  // For high-impact work the authorization must come from someone other than the
+  // operator performing the reversal: one person cannot both decide and undo.
+  if (tx.requires_second_approval && auth.issued_by.trim().toLowerCase() === who.actor.trim().toLowerCase()) {
+    throw new CompensationNotAuthorizedError(
+      "High-impact reversals need an authorization issued by a second admin.",
+    );
+  }
+  const lease = claimExecution(
+    who.tenant,
+    id,
+    `${who.actor}:${randomUUID()}`,
+    ["executing", "verifying", "done", "failed", "needs_review", "partially_compensated", "compensation_failed"],
+    now,
+  );
+  if (!lease) throw new Error("This transaction is being reversed by another operator.");
+  try {
+    const report = await reverseExecution(who, id, lease, {
+      requestedBy: who.actor,
+      authorizedBy: auth.issued_by,
+      authorizationId: auth.id,
+      reason: why,
+    });
+    fencedWrite(
+      who.tenant,
+      id,
+      lease,
+      "UPDATE transactions SET status=?, compensation=?, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND org=?",
+      report.status,
+      JSON.stringify(report),
+      id,
+      who.tenant,
+    );
+    return getTransaction(who, id)!;
+  } finally {
+    releaseExecution(who.tenant, id, lease);
+  }
 }

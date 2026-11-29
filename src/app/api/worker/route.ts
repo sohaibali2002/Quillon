@@ -4,6 +4,7 @@ import { z } from "zod";
 import { guard, audit } from "@/lib/guard";
 import { principalForSession } from "@/lib/rbac";
 import { listRuns, tick, replayRun, recoverySweep } from "@/lib/durable";
+import { recoverStaleExecutions } from "@/lib/transaction";
 
 export const maxDuration = 60;
 
@@ -31,6 +32,10 @@ export async function POST(req: Request) {
     audit(req, gate, "run.replay", parsed.data.id, { ok });
     return Response.json({ ok });
   }
-  const id = await tick(undefined, { tenant: principalForSession(gate).tenant });
-  return Response.json({ ran: id });
+  const tenant = principalForSession(gate).tenant;
+  // A worker that died mid-flight cannot free its own lease; every tick first
+  // releases expired transaction leases so the plan is not blocked forever.
+  const leases = recoverStaleExecutions({ tenant });
+  const id = await tick(undefined, { tenant });
+  return Response.json({ ran: id, leases: leases.recovered });
 }

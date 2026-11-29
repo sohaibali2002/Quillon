@@ -13,7 +13,7 @@ import { getDb } from "@/lib/db";
 
 export type MemoryScope = "conversation" | "agent";
 
-export type MemoryIdentity = { tenant: string; owner: string };
+export type MemoryIdentity = { tenant: string; owner: string; roles?: string[] };
 
 export type MemoryRecord = {
   id: string;

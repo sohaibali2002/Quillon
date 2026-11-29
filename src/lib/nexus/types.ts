@@ -82,6 +82,12 @@ export interface NormalizedEntity {
   /** Vendor fields that do not fit the ontology, preserved as typed extensions. */
   extensions: Record<string, unknown>;
   classification: DataClassification;
+  /**
+   * The access restriction this record carries in its source system, copied
+   * onto every fact so the graph never widens who can see it. Omitted means
+   * tenant-wide.
+   */
+  acl?: { visibility?: string; readers?: string[]; writers?: string[] };
 }
 
 export interface EntityDefinition {

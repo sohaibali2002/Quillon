@@ -1,5 +1,20 @@
 # Changelog
 
+## 2026-11-29 (Nexus SDK documentation)
+
+- New developer documentation set under `docs/nexus-sdk/` (14 pages, Mermaid
+  diagrams): SDK overview and architecture, quickstart with a runnable
+  connector, connector anatomy and validation rules, ontology and semantic
+  mapping, capabilities and verification levels, events and invariants, grants
+  and credentials, the transaction saga, identity resolution and the fact
+  graph, process templates, the HTTP API and `nx_*` tools, testing, and
+  troubleshooting, plus a symbol reference cross-checked against the source.
+- `docs/nexus.md` now points at the SDK set and states the real regression
+  count (`npm run check:nexus`, 38 scenarios).
+- Documents two declared-but-not-yet-enforced behaviours explicitly instead of
+  implying they run: cross-step compensation in the process runner, and that a
+  call token is a bearer capability (`verifyCallToken` is a shape check).
+
 ## 2026-11-28 (Evaluation Forensics: Evaluator Twin, Debrief Forensics, protest clock, corpus)
 
 - New module `src/lib/forensics/*` and workspace panel **Forensics**, wired

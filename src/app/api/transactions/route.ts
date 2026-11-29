@@ -10,7 +10,8 @@ import { guard, audit, auditStrict, capabilitySubject } from "@/lib/guard";
 import { enforceRateLimit } from "@/lib/rate-limit";
 import { principalForSession } from "@/lib/rbac";
 import {
-  planTransaction, simulate, approve, execute, compensate,
+  planTransaction, simulate, approve, execute, compensate, mintCompensationAuthorization,
+  recoverStaleExecutions, CompensationNotAuthorizedError, LeaseLostError,
   getTransaction, listTransactions, getReplay, type TxScope,
 } from "@/lib/transaction";
 
@@ -35,7 +36,16 @@ const schema = z.discriminatedUnion("op", [
   z.object({ op: z.literal("simulate"), id }),
   z.object({ op: z.literal("approve"), id, approved: z.boolean() }),
   z.object({ op: z.literal("execute"), id }),
-  z.object({ op: z.literal("compensate"), id }),
+  // Reversing completed work is a human administrative action: it needs a
+  // written reason and a signed authorization minted for exactly this plan.
+  z.object({
+    op: z.literal("compensate"),
+    id,
+    reason: z.string().trim().min(8).max(500),
+    authorization: z.string().trim().min(20).max(400),
+  }),
+  z.object({ op: z.literal("authorize-compensation"), id, reason: z.string().trim().min(8).max(500) }),
+  z.object({ op: z.literal("recover-leases") }),
   z.object({ op: z.literal("replay"), id }),
 ]);
 
@@ -101,19 +111,46 @@ export async function POST(req: Request) {
         audit(req, gate, "transaction.executed", body.id, { status: tx.status });
         return Response.json({ transaction: tx });
       }
+      case "authorize-compensation": {
+        const auth = mintCompensationAuthorization(maker, body.id, body.reason);
+        audit(req, gate, "transaction.compensation_authorized", body.id, {
+          authorization: auth.id,
+          expires_at: auth.expires_at,
+        });
+        return Response.json({ authorization: auth.authorization, id: auth.id, expires_at: auth.expires_at });
+      }
       case "compensate": {
-        auditStrict(req, gate, "transaction.compensate", body.id, { actor: maker.actor });
-        const tx = await compensate(maker, body.id);
-        audit(req, gate, "transaction.compensated", body.id);
+        auditStrict(req, gate, "transaction.compensate", body.id, {
+          actor: maker.actor,
+          reason: body.reason,
+          authorization: body.authorization.split(".")[1] ?? null,
+        });
+        const tx = await compensate(maker, body.id, { reason: body.reason, authorization: body.authorization });
+        audit(req, gate, "transaction.compensated", body.id, {
+          status: tx.status,
+          outcome: tx.compensation?.outcome ?? null,
+          compensated: tx.compensation?.compensated ?? [],
+          failed: tx.compensation?.failed ?? [],
+        });
         return Response.json({ transaction: tx });
+      }
+      case "recover-leases": {
+        if (!gate.roles?.includes("admin")) {
+          return Response.json(
+            { error: { code: "forbidden", message: "Lease recovery is an admin operation." } },
+            { status: 403 },
+          );
+        }
+        const result = recoverStaleExecutions({ tenant: who.tenant });
+        audit(req, gate, "transaction.leases_recovered", "worker", { recovered: result.recovered.length });
+        return Response.json(result);
       }
       case "replay":
         return Response.json({ replay: getReplay(maker, body.id) });
     }
   } catch (err) {
-    return Response.json(
-      { error: { message: err instanceof Error ? err.message : "Transaction operation failed." } },
-      { status: 409 },
-    );
+    const message = err instanceof Error ? err.message : "Transaction operation failed.";
+    const status = err instanceof CompensationNotAuthorizedError ? 403 : err instanceof LeaseLostError ? 409 : 409;
+    return Response.json({ error: { code: err instanceof Error ? err.name : "error", message } }, { status });
   }
 }

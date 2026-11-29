@@ -37,6 +37,7 @@ jobs:
       - run: node tests/smoke.mjs
       - run: npm run check:salesforce
       - run: npm run check:hubspot
+      - run: npm run check:connectors
       - run: npm run check:netsuite
       - run: npm run check:costpoint
       - run: npm run check:openrouter

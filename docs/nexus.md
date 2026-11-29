@@ -208,10 +208,16 @@ live tenant says `operational-certified`, not `transaction-certified`.
 ## Checks
 
 ```bash
-npm run check:nexus     # 35 scenarios, isolated temp database
+npm run check:nexus     # 38 scenarios, isolated temp database
 npx tsc --noEmit
 ```
 
 The suite runs against its own `DATABASE_PATH` (set before any database module
 is imported) and deletes the file on exit, so it can never write into
 `.data/quillon.db`.
+
+## Building a connector
+
+The developer-facing documentation — architecture diagrams, the connector
+declaration reference, grants, the saga, processes, the API and tools, testing
+and troubleshooting — is in [nexus-sdk/README.md](nexus-sdk/README.md).

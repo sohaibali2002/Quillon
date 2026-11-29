@@ -533,13 +533,15 @@ await check("two workers cannot execute the same transaction", async () => {
   ]);
   await tx.simulate(acme, plan.id);
   tx.approve({ tenant: "acme.test", actor: "checker@acme.test" }, plan.id, true);
-  // Simulate another worker holding a live lease.
-  dbModule.getDb().prepare("UPDATE transactions SET execution_lease = ? WHERE id = ?").run(
-    new Date(Date.now() + 60_000).toISOString(),
-    plan.id,
-  );
+  // Simulate another worker holding a live lease: the holder names the worker,
+  // the expiry is its own column, so only a future expiry blocks a takeover.
+  dbModule.getDb()
+    .prepare("UPDATE transactions SET execution_lease = ?, execution_lease_until = ? WHERE id = ?")
+    .run("live-worker", new Date(Date.now() + 60_000).toISOString(), plan.id);
   await assert.rejects(() => tx.execute(acme, plan.id), /already being executed/);
-  dbModule.getDb().prepare("UPDATE transactions SET execution_lease = NULL WHERE id = ?").run(plan.id);
+  dbModule.getDb()
+    .prepare("UPDATE transactions SET execution_lease = NULL, execution_lease_until = NULL WHERE id = ?")
+    .run(plan.id);
   assert.equal((await tx.execute(acme, plan.id)).status, "done");
 });
 
@@ -562,6 +564,209 @@ await check("destructive actions need two distinct approvers", async () => {
   assert.equal(second.status, "executing");
   assert.equal(second.second_approved_by, "risk@acme.test");
   assert.equal((await tx.execute(acme, plan.id)).status, "done");
+});
+
+// ---------- reversing completed work is a privileged, signed action ----------
+const admin = { tenant: "acme.test", actor: "admin@acme.test", roles: ["admin"] };
+const member = { tenant: "acme.test", actor: "maker@acme.test", roles: ["member"] };
+const REASON = "Customer asked us to withdraw the record before month end.";
+
+async function doneTransaction(title) {
+  const plan = tx.planTransaction(member, title, "reversal fixture", [
+    { kind: "test.write", target: `note:${Math.random().toString(36).slice(2)}`, payload: {} },
+  ]);
+  await tx.simulate(member, plan.id);
+  tx.approve({ tenant: "acme.test", actor: "checker@acme.test", roles: ["member"] }, plan.id, true);
+  assert.equal((await tx.execute(member, plan.id)).status, "done");
+  return plan.id;
+}
+
+await check("reversal refuses a non-admin, an empty reason, and an unsigned request", async () => {
+  const id = await doneTransaction("Reversal authorization");
+  assert.throws(() => tx.mintCompensationAuthorization(member, id, REASON), /admin/i);
+  assert.throws(() => tx.mintCompensationAuthorization(admin, id, "  "), /reason/i);
+  await assert.rejects(() => tx.compensate(admin, id, { reason: REASON, authorization: "" }), /authorization/i);
+  await assert.rejects(
+    () => tx.compensate(admin, id, { reason: REASON, authorization: "cmp.forged.signature" }),
+    /signature|Unknown/i,
+  );
+  // The real token works exactly once.
+  const { authorization } = tx.mintCompensationAuthorization(admin, id, REASON);
+  const reversed = await tx.compensate(admin, id, { reason: REASON, authorization });
+  assert.ok(reversed.compensation, "a reversal records its report");
+  // Re-open the status so the second attempt reaches the single-use check
+  // instead of stopping at the status guard.
+  dbModule.getDb().prepare("UPDATE transactions SET status='done' WHERE id=?").run(id);
+  await assert.rejects(() => tx.compensate(admin, id, { reason: REASON, authorization }), /already used/i);
+});
+
+await check("a reversal authorization cannot be replayed onto another transaction", async () => {
+  const a = await doneTransaction("Reversal A");
+  const b = await doneTransaction("Reversal B");
+  const { authorization } = tx.mintCompensationAuthorization(admin, a, REASON);
+  await assert.rejects(() => tx.compensate(admin, b, { reason: REASON, authorization }), /does not cover/i);
+  // And it still works on the transaction it names.
+  assert.ok((await tx.compensate(admin, a, { reason: REASON, authorization })).compensation);
+});
+
+await check("an expired reversal authorization is refused", async () => {
+  const id = await doneTransaction("Reversal expiry");
+  const past = new Date(Date.now() - 60_000);
+  const { authorization } = tx.mintCompensationAuthorization(admin, id, REASON, { ttlMs: 1_000, now: past });
+  await assert.rejects(() => tx.compensate(admin, id, { reason: REASON, authorization }), /expired/i);
+});
+
+// ---------- an expired execution lease is a timestamp, not the holder ----------
+await check("a crashed worker's expired lease is recovered, not left deadlocked", async () => {
+  const plan = tx.planTransaction(member, "Lease recovery", "worker crash", [
+    { kind: "test.write", target: "note:lease", payload: {} },
+  ]);
+  await tx.simulate(member, plan.id);
+  tx.approve({ tenant: "acme.test", actor: "checker@acme.test", roles: ["member"] }, plan.id, true);
+  // A worker claimed it and died: holder set, expiry already in the past.
+  dbModule.getDb()
+    .prepare("UPDATE transactions SET execution_lease=?, execution_lease_until=? WHERE id=?")
+    .run("dead-worker", new Date(Date.now() - 5_000).toISOString(), plan.id);
+
+  const { recovered } = tx.recoverStaleExecutions({ tenant: "acme.test" });
+  assert.ok(recovered.some((r) => r.id === plan.id && r.outcome === "released"), "the abandoned lease is released");
+  const row = dbModule.getDb().prepare("SELECT execution_lease, execution_lease_until FROM transactions WHERE id=?").get(plan.id);
+  assert.equal(row.execution_lease, null);
+  assert.equal(row.execution_lease_until, null);
+  assert.equal((await tx.execute(member, plan.id)).status, "done", "the run is recoverable after the crash");
+});
+
+await check("a live lease is not recovered and a fencing token cannot be reused", async () => {
+  const plan = tx.planTransaction(member, "Live lease", "still running", [
+    { kind: "test.write", target: "note:live", payload: {} },
+  ]);
+  await tx.simulate(member, plan.id);
+  tx.approve({ tenant: "acme.test", actor: "checker@acme.test", roles: ["member"] }, plan.id, true);
+  const until = new Date(Date.now() + 60_000).toISOString();
+  dbModule.getDb()
+    .prepare("UPDATE transactions SET execution_lease=?, execution_lease_token=?, execution_lease_until=? WHERE id=?")
+    .run("live-worker", "tok-live", until, plan.id);
+  assert.equal(tx.recoverStaleExecutions({ tenant: "acme.test" }).recovered.some((r) => r.id === plan.id), false);
+  // The old holder cannot renew once a newer worker's token is stored.
+  assert.equal(tx.renewExecutionLease("acme.test", plan.id, { holder: "x", token: "tok-stale", until }), false);
+});
+
+// ---------- knowledge-graph record permissions ----------
+const graphAuth = await import("../src/lib/nexus/graph-authority.ts");
+
+const alice = { actorId: "user-alice", roles: ["member"], tenantId: "acme.test" };
+const bob = { actorId: "user-bob", roles: ["member"], tenantId: "acme.test" };
+const finance = { actorId: "user-fin", roles: ["finance"], tenantId: "acme.test" };
+
+await check("a restricted fact is withheld from everyone the source ACL excludes", () => {
+  const acl = graphAuth.normalizeAcl({ visibility: "restricted", readers: ["user:user-bob", "role:finance"] }, "hubspot");
+  assert.equal(graphAuth.canReadFact(acl, alice), false, "a plain member cannot read another user's record");
+  assert.equal(graphAuth.canReadFact(acl, bob), true, "the named reader can");
+  assert.equal(graphAuth.canReadFact(acl, finance), true, "a named role can");
+  assert.equal(graphAuth.canReadFact(acl, { ...alice, elevated: true }), true, "break-glass read is explicit");
+  // Tenant-visible facts stay readable; absent ACL means tenant-visible.
+  assert.equal(graphAuth.canReadFact(graphAuth.TENANT_ACL, alice), true);
+  assert.equal(graphAuth.canReadFact(null, alice), true);
+});
+
+await check("an ACL that cannot be parsed fails closed", () => {
+  const acl = graphAuth.parseAcl("{not json");
+  assert.equal(acl.visibility, "restricted");
+  assert.deepEqual(acl.readers, []);
+  assert.equal(graphAuth.canReadFact(acl, alice), false);
+  // An unrecognised declaration restricts rather than widens, with a system fallback.
+  const odd = graphAuth.normalizeAcl({ visibility: "public" }, "netsuite");
+  assert.equal(odd.visibility, "restricted");
+  assert.deepEqual(odd.readers, ["system:netsuite"]);
+  assert.equal(graphAuth.canReadFact(odd, { ...alice, roles: ["service"] }), true, "only the service principal");
+});
+
+await check("graph writes require trusted ingestion or a confirmed, reasoned admin elevation", () => {
+  const write = { tenantId: "acme.test", connectorId: "hubspot" };
+  const base = { tenantId: "acme.test", actorId: "user-alice", roles: ["member"] };
+  const kind = (fn) => {
+    try {
+      fn();
+      return "allowed";
+    } catch (e) {
+      return e instanceof graphAuth.GraphWriteDeniedError ? e.code : "other";
+    }
+  };
+  assert.equal(kind(() => graphAuth.authorizeGraphWrite({ ...base, authority: "ingestion" }, write)), "token_required");
+  assert.equal(
+    kind(() => graphAuth.authorizeGraphWrite({ ...base, authority: "ingestion", ingestionToken: "nxi.abc.def" }, write)),
+    "token_invalid",
+  );
+  assert.equal(
+    kind(() => graphAuth.authorizeGraphWrite({ ...base, authority: "elevated", confirmed: true, reason: "fix the record" }, write)),
+    "not_admin",
+  );
+  assert.equal(
+    kind(() =>
+      graphAuth.authorizeGraphWrite({ ...base, roles: ["admin"], authority: "elevated", reason: "fix the record" }, write),
+    ),
+    "not_confirmed",
+  );
+  assert.equal(
+    kind(() => graphAuth.authorizeGraphWrite({ ...base, roles: ["admin"], authority: "elevated", confirmed: true }, write)),
+    "reason_required",
+  );
+
+  // Only an admin can mint, and the token is bound to tenant + connector + use.
+  const adminWho = { tenant: "acme.test", actor: "user-admin", roles: ["admin"] };
+  assert.throws(() => graphAuth.mintIngestionToken({ ...adminWho, roles: ["member"] }, "hubspot"), /admin/i);
+  const { token } = graphAuth.mintIngestionToken(adminWho, "hubspot");
+  assert.equal(
+    graphAuth.authorizeGraphWrite({ ...base, authority: "ingestion", ingestionToken: token }, write).authority,
+    "ingestion",
+  );
+  assert.equal(
+    kind(() => graphAuth.authorizeGraphWrite({ ...base, authority: "ingestion", ingestionToken: token }, write)),
+    "token_replayed",
+    "a token is single-use",
+  );
+  const { token: other } = graphAuth.mintIngestionToken(adminWho, "hubspot");
+  assert.equal(
+    kind(() => graphAuth.authorizeGraphWrite({ ...base, authority: "ingestion", ingestionToken: other }, { ...write, connectorId: "netsuite" })),
+    "token_connector",
+  );
+  const { token: foreign } = graphAuth.mintIngestionToken(adminWho, "hubspot");
+  assert.equal(
+    kind(() => graphAuth.authorizeGraphWrite({ ...base, tenantId: "globex.test", authority: "ingestion", ingestionToken: foreign }, write)),
+    "tenant_mismatch",
+  );
+  const { token: expired } = graphAuth.mintIngestionToken(adminWho, "hubspot", { ttlMs: 1_000, now: new Date(Date.now() - 60_000) });
+  assert.equal(
+    kind(() => graphAuth.authorizeGraphWrite({ ...base, authority: "ingestion", ingestionToken: expired }, write)),
+    "token_expired",
+  );
+});
+
+await check("a refused graph write is recorded with both the incoming and stored values", () => {
+  const clusterId = `cluster-${process.pid}`;
+  const now = new Date().toISOString();
+  dbModule.getDb()
+    .prepare(
+      "INSERT INTO nexus_clusters (id, tenant_id, ontology_type, resolution, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .run(clusterId, "acme.test", "core.party", "deterministic", now, now);
+  graphAuth.recordGraphConflict({
+    tenantId: "acme.test",
+    clusterId,
+    field: "email",
+    kind: "denied_write",
+    incomingValue: "attacker@evil.test",
+    incumbentValue: "real@acme.test",
+    incomingAuthority: "denied",
+    actorId: "user-eve",
+    detail: { reason: "connector lacked write ACL" },
+  });
+  const rows = graphAuth.listGraphConflicts({ ...alice }, clusterId, 50);
+  assert.equal(rows.length, 1, "the refusal is auditable, not silent");
+  assert.equal(rows[0].kind, "denied_write");
+  assert.equal(rows[0].incomingValue, "attacker@evil.test");
+  assert.equal(rows[0].incumbentValue, "real@acme.test");
+  assert.throws(() => graphAuth.listGraphConflicts({ ...alice, tenantId: "globex.test" }, clusterId), /not found/);
 });
 
 // ---------- tenant scoping of governance data ----------

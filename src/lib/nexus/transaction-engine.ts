@@ -225,7 +225,14 @@ export async function executeCapability(args: ExecuteInput): Promise<Transaction
   // --- check: preconditions + invariants ------------------------------------
   const invariantFailures: string[] = [];
   if (args.clusterId) {
-    const snapshot = factSnapshot(args.tenantId, args.clusterId, ontologyOf(args.capability) ?? "");
+    // Invariant evaluation is a server-side consistency read over facts the
+    // transaction itself is about; it runs with an internal elevated principal
+    // so a restricted fact cannot silently disable an invariant.
+    const snapshot = factSnapshot(
+      { tenantId: args.tenantId, actorId: `engine:${args.actorId}`, roles: ["admin"], elevated: true },
+      args.clusterId,
+      ontologyOf(args.capability) ?? "",
+    );
     const invariantContext = {
       tenantId: args.tenantId,
       facts: snapshot,

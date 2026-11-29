@@ -33,6 +33,19 @@ process.on("exit", () => {
 
 const { getDb } = await import("../src/lib/db.ts");
 const { runWithTenant } = await import("../src/lib/tenant-context.ts");
+const { mintIngestionToken } = await import("../src/lib/nexus/graph-authority.ts");
+
+// Graph writes now need a trusted ingestion authority. Each helper call mints a
+// fresh single-use token bound to this tenant and the writing connector.
+function ingestCtx(connectorId, tenantId = "nexus-test") {
+  const { token } = mintIngestionToken({ tenant: tenantId, actor: "human-1", roles: ["admin"] }, connectorId);
+  return { tenantId, actorId: "human-1", roles: ["admin"], authority: "ingestion", ingestionToken: token };
+}
+
+// Reads carry the reader's identity, so record-level ACLs can withhold fields.
+function readCtx(tenantId = "nexus-test", roles = ["member"]) {
+  return { tenantId, actorId: "human-1", roles };
+}
 const nx = await import("../src/lib/nexus/index.ts");
 const {
   CLASSIFICATION_ORDER,
@@ -78,6 +91,7 @@ function check(name, fn) {
     } catch (err) {
       failures.push({ name, err });
       console.log(`FAIL ${name}: ${err?.message ?? err}`);
+      if (process.env.NX_STACK) console.log(err?.stack);
     }
   })();
 }
@@ -213,11 +227,11 @@ await runWithTenant("nexus-test", async () => {
       fields: { displayName: "Time Travel Co", email: "tt@example.com" }, extensions: {}, classification: "INTERNAL",
     };
     const resolved = resolveEntity(tenant, entity);
-    ingestFacts({ tenantId: tenant, clusterId: resolved.clusterId, entity });
+    ingestFacts({ tenantId: tenant, clusterId: resolved.clusterId, entity }, ingestCtx(entity.sourceConnector));
     const before = new Date(Date.now() - 60_000).toISOString();
-    const past = readFactAt(tenant, resolved.clusterId, before);
+    const past = readFactAt(readCtx(), resolved.clusterId, before);
     assert.equal(Object.keys(past).length, 0, "no facts valid before ingest");
-    const now = readFactAt(tenant, resolved.clusterId, new Date().toISOString());
+    const now = readFactAt(readCtx(), resolved.clusterId, new Date().toISOString());
     assert.equal(now.displayName, "Time Travel Co");
   });
 
@@ -231,7 +245,7 @@ await runWithTenant("nexus-test", async () => {
       fields: { displayName: "Authority Co", creditStatus: "ok" }, extensions: {}, classification: "INTERNAL",
     };
     const resolved = resolveEntity(tenant, entity);
-    ingestFacts({ tenantId: tenant, clusterId: resolved.clusterId, entity });
+    ingestFacts({ tenantId: tenant, clusterId: resolved.clusterId, entity }, ingestCtx(entity.sourceConnector));
 
     const crmCopy = {
       ontologyType: "crm.customer", sourceConnector: "salesforce-crm", sourceType: "Account", sourceId: "AUTH-1-CRM",
@@ -241,14 +255,14 @@ await runWithTenant("nexus-test", async () => {
     // Merge the CRM copy into the same cluster so both facts live on one entity.
     const crmResolved = resolveEntity(tenant, crmCopy);
     if (crmResolved.clusterId !== resolved.clusterId) mergeClusters(tenant, crmResolved.clusterId, resolved.clusterId, "human-1");
-    ingestFacts({ tenantId: tenant, clusterId: resolved.clusterId, entity: crmCopy });
+    ingestFacts({ tenantId: tenant, clusterId: resolved.clusterId, entity: crmCopy }, ingestCtx(crmCopy.sourceConnector));
 
-    const history = factHistory(tenant, resolved.clusterId, "creditStatus");
+    const history = factHistory(readCtx(), resolved.clusterId, "creditStatus");
     const authoritative = history.filter((h) => h.ownership === "authoritative");
     const conflicting = history.filter((h) => h.ownership === "conflicting");
     assert.ok(authoritative.length >= 1, "authoritative fact preserved");
     assert.ok(conflicting.length >= 1, "replicating disagreement recorded as conflicting");
-    const current = readFactAt(tenant, resolved.clusterId, new Date().toISOString());
+    const current = readFactAt(readCtx(), resolved.clusterId, new Date().toISOString());
     assert.equal(current.creditStatus, "ok", "authoritative value wins the now-view");
   });
 

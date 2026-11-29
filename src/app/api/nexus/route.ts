@@ -26,16 +26,19 @@ import {
   ingestFacts,
   listConnectors,
   listDrifts,
+  listGraphConflicts,
   listIngestedEvents,
   listGrants,
   listMappings,
   listTransactions,
   markRepaired,
   mergeClusters,
+  mintIngestionToken,
   negotiate,
   planProcess,
   persistMappings,
   readFactAt,
+  readFactAtScoped,
   registerConnector,
   rejectMapping,
   resolveEntity,
@@ -67,6 +70,7 @@ const opSchema = z.enum([
   "mapping-list",
   "entity-resolve",
   "cluster-history",
+  "ingestion-token",
   "cluster-merge",
   "cluster-unmerge",
   "event-ingest",
@@ -247,21 +251,57 @@ export async function POST(req: Request) {
           fields: entity.fields ?? {},
           extensions: entity.extensions ?? {},
           classification: (entity.classification ?? "INTERNAL") as "INTERNAL",
+          // The source record's restriction travels with the fact. Absent
+          // means tenant-wide, as before; present means every read is filtered.
+          ...(args.acl && typeof args.acl === "object" ? { acl: args.acl as { visibility?: string; readers?: string[] } } : {}),
         };
         const resolved = resolveEntity(tenant, normalized);
-        const written = ingestFacts({ tenantId: tenant, clusterId: resolved.clusterId, entity: normalized });
-        audit(req, gate, "nexus.entity.resolve", "nexus", { cluster: resolved.clusterId, matchedOn: resolved.matchedOn });
+        // Writing the graph needs trusted ingestion or an elevated, confirmed
+        // human action; a refused write is recorded, not silently dropped.
+        const written = ingestFacts(
+          { tenantId: tenant, clusterId: resolved.clusterId, entity: normalized },
+          {
+            tenantId: tenant,
+            actorId,
+            roles: gate.roles ?? [],
+            authority: args.writeAuthority === "elevated" ? "elevated" : "ingestion",
+            ingestionToken: typeof args.ingestionToken === "string" ? args.ingestionToken : undefined,
+            confirmed: args.confirmed === true,
+            reason: typeof args.reason === "string" ? args.reason : undefined,
+          },
+        );
+        audit(req, gate, "nexus.entity.resolve", "nexus", {
+          cluster: resolved.clusterId,
+          matchedOn: resolved.matchedOn,
+          authority: args.writeAuthority === "elevated" ? "elevated" : "ingestion",
+          written: written.written,
+        });
         return json({ ...resolved, factsWritten: written.written });
       }
 
       case "cluster-history": {
         const clusterId = str("clusterId");
         const asOf = typeof args.asOf === "string" ? args.asOf : undefined;
+        const reader = { tenantId: tenant, actorId, roles: gate.roles ?? [] };
+        const nowView = readFactAtScoped(reader, clusterId, new Date().toISOString());
+        const pastView = asOf ? readFactAtScoped(reader, clusterId, asOf) : null;
         return json({
-          now: readFactAt(tenant, clusterId, new Date().toISOString()),
-          asOf: asOf ? readFactAt(tenant, clusterId, asOf) : undefined,
-          history: factHistory(tenant, clusterId, typeof args.field === "string" ? args.field : undefined),
+          now: nowView.values,
+          asOf: pastView ? pastView.values : undefined,
+          withheld: [...new Set([...nowView.withheld, ...(pastView?.withheld ?? [])])],
+          history: factHistory(reader, clusterId, typeof args.field === "string" ? args.field : undefined),
+          conflicts: listGraphConflicts(reader, clusterId),
         });
+      }
+
+      case "ingestion-token": {
+        const minted = mintIngestionToken(
+          { tenant, actor: actorId, roles: gate.roles ?? [] },
+          str("connectorId"),
+          { ttlMs: typeof args.ttlSeconds === "number" ? args.ttlSeconds * 1000 : undefined },
+        );
+        audit(req, gate, "nexus.ingestion.token", "nexus", { connector: str("connectorId"), expires: minted.expires_at });
+        return json(minted);
       }
 
       case "cluster-merge": {
