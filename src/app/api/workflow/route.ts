@@ -11,6 +11,7 @@ async function secure(req: Request) {
 import { createUIMessageStream, createUIMessageStreamResponse } from "ai";
 import { z } from "zod";
 import { guard, capabilitySubject } from "@/lib/guard";
+import { publicFailure } from "@/lib/errors";
 import { enforceRateLimit } from "@/lib/rate-limit";
 import { principalForSession, roleOf } from "@/lib/rbac";
 import { scopedToolset } from "@/lib/tool-registry";
@@ -205,14 +206,12 @@ export async function POST(req: Request) {
             slowest: null,
             fastest: null,
             model: model ?? "gateway default",
-            error:
-              error instanceof Error ? error.message : "Workflow failed.",
+            error: publicFailure(error, "Workflow failed.").message,
           } satisfies SummaryPart,
         });
       }
     },
-    onError: (error) =>
-      error instanceof Error ? error.message : "Workflow failed.",
+    onError: (error) => publicFailure(error, "Workflow failed.").message,
   });
 
   return createUIMessageStreamResponse({ stream });

@@ -11,10 +11,19 @@
 //   netns   network namespace only (filesystem stays the host's)
 //   none    no isolation available on this host
 //
+//   Every run also carries rlimits (no core dumps, 512 MiB files, 1024 fds,
+//   30 s cpu) applied to the whole tree, so a crash cannot write process memory
+//   into the directory whose artifacts are returned to the caller. Mounts the
+//   jail cannot make are recorded in a status file outside the run directory
+//   and reported in the result instead of failing silently. A missing /proc is
+//   left missing on purpose: binding the host's /proc would hand the code every
+//   process's environment, including the app's own secrets.
+//
 //   QUILLON_SANDBOX_NETWORK=1             allow outbound network inside the jail
 //   QUILLON_SANDBOX_REQUIRE_ISOLATION=1   refuse to execute unless jailed
 //   QUILLON_SANDBOX_ISOLATION=off         run unwrapped (development only)
 import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -27,6 +36,12 @@ export type SandboxIsolation = {
   prefix: string[];
   network: boolean;
   detail: string;
+  /**
+   * Where the chroot jail records a mount it could not make. Kept outside the
+   * run directory, which the code itself can write, so the report cannot be
+   * forged or blanked by the run it describes.
+   */
+  statusPath?: string;
 };
 
 type Caps = { bwrap: string[] | null; chroot: boolean; netns: boolean };
@@ -34,19 +49,55 @@ type Caps = { bwrap: string[] | null; chroot: boolean; netns: boolean };
 let probe: Promise<Caps> | null = null;
 
 const JAIL_SCRIPT = `set -e
+umask 077
+# A core dump from a crashed interpreter would write process memory — env,
+# mounted paths, anything the run held — into the work directory, where it is
+# captured back to the caller; cap core size, file size, cpu and fds so the run
+# cannot fill the disk or the fd table before its timeout fires.
+ulimit -c 0 2>/dev/null || true
+ulimit -f 524288 2>/dev/null || true
+ulimit -t 30 2>/dev/null || true
+ulimit -n 1024 2>/dev/null || true
 R="$1"; W="$2"; NM="$3"; NET="$4"; shift 4
+# Best-effort mounts used to fail silently; record each one outside the jail so
+# the result can say the run had a degraded mount instead of implying it did not.
+S="\${QUILLON_JAIL_STATUS:-}"
+note() { [ -n "$S" ] && printf '%s\\n' "$1" >> "$S" 2>/dev/null; return 0; }
+RO=""
+while [ $# -gt 0 ] && [ "$1" != "--" ]; do RO="$RO $1"; shift; done
+if [ $# -gt 0 ]; then shift; fi
 mkdir -p "$R"/usr "$R"/bin "$R"/sbin "$R"/lib "$R"/lib64 "$R"/etc "$R"/tmp "$R"/nm "$R"/proc
 mount --rbind /usr "$R/usr" 2>/dev/null || exit 41
-mount -o remount,bind,ro "$R/usr" 2>/dev/null || exit 43
-for d in /bin /sbin /lib /lib64; do [ -e "$d" ] && { mkdir -p "$R$d"; mount --rbind "$d" "$R$d" 2>/dev/null || exit 45; mount -o remount,bind,ro "$R$d" 2>/dev/null || exit 45; }; done
-mount -t tmpfs none "$R/tmp" 2>/dev/null || true
-mount -t proc proc "$R/proc" 2>/dev/null || true
-[ -d /etc/ssl ] && { mkdir -p "$R/etc/ssl"; mount --rbind /etc/ssl "$R/etc/ssl" 2>/dev/null || true; mount -o remount,bind,ro "$R/etc/ssl" 2>/dev/null || true; }
-[ -n "$NM" ] && { mkdir -p "$R/nm"; mount --rbind "$NM" "$R/nm" 2>/dev/null || exit 44; mount -o remount,bind,ro "$R/nm" 2>/dev/null || exit 44; : > "$R/nm/.quillon-ro-probe" 2>/dev/null && { rm -f "$R/nm/.quillon-ro-probe"; exit 46; }; }
+mount -o remount,bind,ro,nosuid,nodev "$R/usr" 2>/dev/null || exit 43
+for d in /bin /sbin /lib /lib64; do [ -e "$d" ] && { mkdir -p "$R$d"; mount --rbind "$d" "$R$d" 2>/dev/null || exit 45; mount -o remount,bind,ro,nosuid,nodev "$R$d" 2>/dev/null || exit 45; }; done
+# Sized tmpfs: the jailed /tmp is memory, so an unrestricted one is a way to
+# exhaust the host without tripping the run's own memory cap.
+mount -t tmpfs -o nosuid,nodev,size=256m,nr_inodes=8192,mode=1777 none "$R/tmp" 2>/dev/null || note tmpfs
+# No fallback to the host's /proc: binding it would hand the code every
+# process's environment, including the app's own secrets. An empty /proc is
+# stronger than none at all and is reported as a degraded mount.
+mount -t proc proc "$R/proc" 2>/dev/null || note proc
+[ -d /etc/ssl ] && { mkdir -p "$R/etc/ssl"; mount --rbind /etc/ssl "$R/etc/ssl" 2>/dev/null || note etc-ssl; mount -o remount,bind,ro,nosuid,nodev "$R/etc/ssl" 2>/dev/null || note etc-ssl-ro; }
+[ -n "$NM" ] && { mkdir -p "$R/nm"; mount --rbind "$NM" "$R/nm" 2>/dev/null || exit 44; mount -o remount,bind,ro,nosuid,nodev "$R/nm" 2>/dev/null || exit 44; if { : > "$R/nm/.quillon-ro-probe"; } 2>/dev/null; then rm -f "$R/nm/.quillon-ro-probe"; exit 46; fi; }
+# Program directories the operator registered (a server script in the project):
+# bound read-only at the same absolute path, so the command resolves while the
+# jail still hides everything else.
+for d in $RO; do mkdir -p "$R$d"; mount --bind "$d" "$R$d" 2>/dev/null || exit 47; mount -o remount,bind,ro,nosuid,nodev "$R$d" 2>/dev/null || exit 47; done
 printf 'root:x:0:0:root:/root:/bin/sh\\n' > "$R/etc/passwd"
-if [ "$NET" = "1" ] && [ -r /etc/resolv.conf ]; then cp /etc/resolv.conf "$R/etc/resolv.conf" 2>/dev/null || : > "$R/etc/resolv.conf"; else : > "$R/etc/resolv.conf"; fi
+if [ "$NET" = "1" ] && [ -r /etc/resolv.conf ]; then cp /etc/resolv.conf "$R/etc/resolv.conf" 2>/dev/null || { : > "$R/etc/resolv.conf"; note resolv-conf; }; else : > "$R/etc/resolv.conf"; fi
 mkdir -p "$R$W"
 mount --bind "$W" "$R$W" 2>/dev/null || exit 42
+mount -o remount,bind,nosuid,nodev "$R$W" 2>/dev/null || exit 42
+# Inside the user namespace this process is uid 0 with a full capability set,
+# and CAP_SYS_ADMIN lets it mount: a chroot alone is then escapable in principle.
+# setpriv empties the bounding/inheritable/ambient sets and sets no-new-privs, so
+# the jailed code has no capabilities at all, setuid bits are inert, and mount
+# and chroot both return EPERM.
+DROP=""
+for c in /usr/bin/setpriv /bin/setpriv /usr/sbin/setpriv; do [ -x "$R$c" ] && { DROP="$c"; break; }; done
+if [ -n "$DROP" ]; then
+exec chroot "$R" /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$W" TMPDIR=/tmp NODE_PATH=/nm "$DROP" --ambient-caps=-all --inh-caps=-all --bounding-set=-all --no-new-privs -- /bin/sh -c 'cd "$0" || exit 1; exec "$@"' "$W" "$@"
+fi
 exec chroot "$R" /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$W" TMPDIR=/tmp NODE_PATH=/nm /bin/sh -c 'cd "$0" || exit 1; exec "$@"' "$W" "$@"
 `;
 
@@ -58,11 +109,20 @@ function runnable(command: string, args: string[], timeout = 8_000): boolean {
   }
 }
 
+/** True when the jail can strip every capability from the code it runs. */
+function hasSetpriv(): boolean {
+  return ["/usr/bin/setpriv", "/bin/setpriv", "/usr/sbin/setpriv"].some((p) => existsSync(p));
+}
+
 function bwrapBase(): string[] | null {
   const base = [
     "--unshare-all",
     "--die-with-parent",
     "--new-session",
+    "--cap-drop",
+    "ALL",
+    "--hostname",
+    "quillon-sandbox",
     "--ro-bind-try",
     "/usr",
     "/usr",
@@ -90,7 +150,7 @@ function chrootWorks(): boolean {
     const jail = join(dir, "jail.sh");
     mkdirSync(root, { recursive: true });
     writeFileSync(jail, JAIL_SCRIPT);
-    return runnable("unshare", ["-rmpf", "-n", "--", "/bin/bash", jail, root, dir, "", "0", "/usr/bin/true"]);
+    return runnable("unshare", ["-rmpf", "-n", "--", "/bin/bash", jail, root, dir, "", "0", "--", "/usr/bin/true"]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -127,7 +187,7 @@ function makeEtc(dir: string, network: boolean): string {
  */
 export async function sandboxIsolation(
   dir: string,
-  opts: { nodeModules?: string } = {},
+  opts: { nodeModules?: string; roDirs?: string[] } = {},
 ): Promise<SandboxIsolation> {
   const network = process.env.QUILLON_SANDBOX_NETWORK === "1";
   if (process.env.QUILLON_SANDBOX_ISOLATION === "off") {
@@ -160,6 +220,7 @@ export async function sandboxIsolation(
       "/etc/alternatives",
       "/etc/alternatives",
       ...(opts.nodeModules ? ["--ro-bind-try", opts.nodeModules, "/node_modules"] : []),
+      ...(opts.roDirs ?? []).flatMap((dir) => ["--ro-bind-try", dir, dir]),
       "--bind",
       dir,
       dir,
@@ -182,8 +243,10 @@ export async function sandboxIsolation(
     mkdirSync(root, { recursive: true });
     const jail = join(dir, ".jail.sh");
     writeFileSync(jail, JAIL_SCRIPT);
+    const statusPath = join(tmpdir(), `quillon-jail-${randomUUID().slice(0, 12)}.status`);
     return {
       mode: "chroot",
+      statusPath,
       prefix: [
         "unshare",
         "-rmpf",
@@ -195,10 +258,14 @@ export async function sandboxIsolation(
         dir,
         opts.nodeModules ?? "",
         network ? "1" : "0",
+        ...(opts.roDirs ?? []),
+        "--",
       ],
       network,
       detail:
-        "chroot jail in a user/mount/pid namespace: read-only /usr,/lib root, private /tmp, network " +
+        "chroot jail in a user/mount/pid namespace: read-only /usr,/lib root, private /tmp, " +
+        (hasSetpriv() ? "all capabilities dropped" : "capabilities NOT dropped (setpriv missing)") +
+        ", network " +
         (network ? "allowed" : "denied"),
     };
   }

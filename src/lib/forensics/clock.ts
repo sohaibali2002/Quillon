@@ -49,10 +49,23 @@ export interface ProtestClock {
   computedAt: string;
 }
 
+/**
+ * A calendar date. The regex alone is not enough: `2026-02-31` matches it and
+ * `new Date()` silently rolls it forward to 3 March, which would move a legal
+ * deadline. The round trip rejects every impossible date, including a leap day
+ * in a non-leap year, because the re-serialised day must equal the input.
+ */
 function parseDate(value: string): Date | null {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
   const date = new Date(`${value}T00:00:00.000Z`);
-  return Number.isNaN(date.getTime()) ? null : date;
+  if (Number.isNaN(date.getTime())) return null;
+  if (iso(date) !== value) return null;
+  return date;
+}
+
+/** Unambiguous message for a value that is not a real calendar date. */
+function invalidDate(field: string, value: string): Error {
+  return new Error(`${field} "${value}" is not a real calendar date; expected YYYY-MM-DD (for example 2026-03-01).`);
 }
 
 function iso(date: Date): string {
@@ -214,14 +227,19 @@ function statusOf(dueDate: string, today: string, applicable: boolean): { status
  * introduced by omission.
  */
 export function computeProtestClock(input: ClockInput): ProtestClock {
-  if (!parseDate(input.noticeDate)) throw new Error("noticeDate must be YYYY-MM-DD.");
+  if (!parseDate(input.noticeDate)) throw invalidDate("noticeDate", input.noticeDate);
+  // An invalid reference date is refused rather than replaced with today: a
+  // wrong clock silently recomputes every "due soon" flag from the wrong day.
+  if (input.now !== undefined && !parseDate(input.now)) throw invalidDate("now", input.now);
   const today = iso(parseDate(input.now ?? "") ?? new Date());
   const deadlines: ClockDeadline[] = [];
 
   for (const rule of RULES) {
     const anchorValue = rule.anchor ? input[rule.anchor] : undefined;
+    // Provided but impossible is an error; omitted stays not_applicable.
+    if (typeof anchorValue === "string" && !parseDate(anchorValue)) throw invalidDate(String(rule.anchor), anchorValue);
     const anchor = typeof anchorValue === "string" ? anchorValue : undefined;
-    if (!anchor || !parseDate(anchor)) {
+    if (!anchor) {
       deadlines.push({
         id: rule.id,
         label: rule.label,

@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Quillon sandbox hardening — 2026-11-28</title>
+<style>
+  body{font:14px/1.55 system-ui,sans-serif;max-width:60rem;margin:2rem auto;padding:0 1rem;color:#1c2024;background:#fff}
+  h1{font-size:1.35rem;margin:0 0 .25rem} h2{font-size:1.05rem;margin:1.6rem 0 .5rem}
+  table{border-collapse:collapse;width:100%;margin:.5rem 0 1rem}
+  th,td{border:1px solid #d5dbe1;padding:.4rem .5rem;text-align:left;vertical-align:top;font-size:.92rem}
+  th{background:#f2f5f7} code{font-family:ui-monospace,monospace;font-size:.88em;overflow-wrap:anywhere}
+  .muted{color:#5b6672}
+  @media (max-width:640px){
+    h1{font-size:1.15rem}
+    thead, th{display:none}
+    table,tbody,tr,td{display:block;width:100%}
+    tr{border:1px solid #d5dbe1;border-radius:6px;margin:0 0 .85rem;overflow:hidden}
+    td{border:0;border-top:1px solid #e6ebef}
+    td:first-child{border-top:0;background:#f2f5f7;font-weight:600}
+    td::before{content:attr(data-l);display:block;font-size:.7rem;text-transform:uppercase;letter-spacing:.04em;color:#5b6672;margin-bottom:.15rem}
+    li{margin-bottom:.35rem}
+  }
+</style>
+</head>
+<body>
+<h1>Quillon — sandbox and isolation hardening</h1>
+<p class="muted">Scope: code-execution sandbox (<code>runCode</code>), OS jail (<code>sandbox-isolation.ts</code>), cgroup containment, MCP stdio confinement. Date 2026-11-28.</p>
+
+<h2>Threat model and trust boundaries</h2>
+<p>Untrusted input: model-authored code and argv, ingested data files, stdin, and registry MCP server programs. Trusted: the app process, its credentials and database. Boundaries crossed per run: app process → child interpreter, app → filesystem, child → network, child → kernel resource limits. Assets at risk: app heap and availability, project files (<code>.env.local</code>, database), host filesystem, provider credentials.</p>
+
+<h2>Findings, severity, evidence</h2>
+<table>
+<tr><th>Sev</th><th>Finding</th><th>Evidence (reproduced before the fix)</th><th>Fix</th></tr>
+<tr><td data-l="Severity">P1</td><td data-l="Finding">Unhandled <code>EPIPE</code> on <code>child.stdin</code> when the program does not read stdin — kills the app process</td><td data-l="Evidence">probe printed <code>UNCAUGHT: EPIPE</code>; process exited 9</td><td data-l="Fix"><code>child.stdin.on("error")</code>, stdin capped at <code>MAX_STDIN_CHARS</code></td></tr>
+<tr><td data-l="Severity">P1</td><td data-l="Finding">Parent buffered a run's entire output (amplification ≈2.5×)</td><td data-l="Evidence"><code>rssBefore 68 rssAfter 582</code> MB for a 200 MB output</td><td data-l="Fix">retain at most <code>MAX_OUTPUT_CHARS</code> per stream, count all chars</td></tr>
+<tr><td data-l="Severity">P1</td><td data-l="Finding">Jailed code ran with a full capability set in the user namespace (CAP_SYS_ADMIN / CAP_SYS_CHROOT), so <code>mount</code> was permitted and chroot escape was possible in principle</td><td data-l="Evidence"><code>mount -t tmpfs</code> returned "mount point does not exist" (permission passed)</td><td data-l="Fix"><code>setpriv --ambient-caps=-all --inh-caps=-all --bounding-set=-all --no-new-privs</code> before executing user code; <code>mount</code>/<code>chroot</code> now return EPERM</td></tr>
+<tr><td data-l="Severity">P2</td><td data-l="Finding"><code>runCode</code> trusted callers for sizes; <code>MAX_FILE_CHARS</code> declared but unenforced; code/stdin/argv unbounded on builtin-tool and document-generation paths</td><td data-l="Evidence">600 KB file and 30-file sets written unchecked</td><td data-l="Fix"><code>inputProblem()</code> gate before any temp dir: source, per-file, total-ingest, stdin, argv item/count/length, NUL rejection</td></tr>
+<tr><td data-l="Severity">P2</td><td data-l="Finding">Jailed <code>/tmp</code> was an unsized tmpfs (memory outside the run's memory cap)</td><td data-l="Evidence">jail script, <code>mount -t tmpfs none</code></td><td data-l="Fix"><code>size=256m,nr_inodes=8192,mode=1777,nosuid,nodev</code></td></tr>
+<tr><td data-l="Severity">P2</td><td data-l="Finding">Read-only binds kept setuid/setgid/device semantics</td><td data-l="Evidence">jail script remount list</td><td data-l="Fix">every bind remounted <code>ro,nosuid,nodev</code>; <code>umask 077</code></td></tr>
+<tr><td data-l="Severity">P3</td><td data-l="Finding">MCP program resolution used raw <code>PATH</code>, so <code>.</code> or an empty entry resolved against the server's writable workdir</td><td data-l="Evidence"><code>resolveOnPath</code> split <code>process.env.PATH</code> with no filter</td><td data-l="Fix">absolute directories only (<code>safePathDirs()</code>), applied to the spawned env too</td></tr>
+<tr><td data-l="Severity">P3</td><td data-l="Finding">OOM killed one child of the cgroup; survivors kept running</td><td data-l="Evidence"><code>memory.oom.group</code> unset</td><td data-l="Fix"><code>memory.oom.group=1</code></td></tr>
+</table>
+
+<h2>Regression tests (each reproduces its attack)</h2>
+<ul>
+<li><code>check:security</code> — "the jail runs user code with no capabilities, so mount and chroot both fail"</li>
+<li>"a program that never reads stdin cannot crash the caller (EPIPE)"</li>
+<li>"a flood of output is counted but not retained in the parent"</li>
+<li>"runCode enforces its own limits, not only the HTTP route's"</li>
+<li>"an MCP server's PATH never resolves through a relative or empty entry"</li>
+<li>"an OOM kills the whole sandbox group, not one child of it"</li>
+</ul>
+
+<h2>Control decisions</h2>
+<p>Authorisation model unchanged: authority → capability → record policy, tenant-scoped. Fail-closed posture kept — no jail means no run; a host without <code>setpriv</code> still gets the jail, with the missing capability drop stated in the isolation detail. Release blockers: any P1 above regressing, or a scanner finding that is not allowlisted with a reason.</p>
+
+<h2>Verification run</h2>
+<p><code>npx tsc --noEmit</code> 0 · <code>npm run check:security</code> 76 passed, exit 0 · <code>npm run build</code> 0 · <code>tests/smoke.mjs</code> 60/60 (2 skipped, no provider key) · <code>scripts/check-audit.mjs</code> 0 high, 0 critical, 2 moderate allowlisted.</p>
+
+<h2>Open</h2>
+<p>The bubblewrap branch (<code>--cap-drop ALL</code>, <code>--hostname</code>) is untested on this host: <code>bwrap</code> refuses to start here ("Unexpected capabilities but not setuid"), so all runs above exercised the chroot jail. gitleaks/semgrep/trivy are not installed in this image; the dependency gate is the configured scanner.</p>
+</body>
+</html>

@@ -40,7 +40,13 @@ export function GET() {
 }
 
 const fileSchema = z.object({
-  name: z.string().min(1).max(200),
+  name: z
+    .string()
+    .min(1)
+    .max(200)
+    .refine((n) => !(n.split(/[\\/]/).pop() ?? "").startsWith("."), {
+      message: "must be a plain file name, not a dotfile or a path",
+    }),
   content: z.string().max(MAX_FILE_CHARS),
 });
 

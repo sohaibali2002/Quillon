@@ -9,7 +9,7 @@ import { checkCapability } from "@/lib/capability";
 import { redactDeep, safeErrorMessage } from "@/lib/sanitize";
 import { withToolSignal } from "@/lib/tool-signal";
 import { toolVerdict } from "@/lib/tool-authority";
-import { readPolicyReason, recordPolicyReason } from "@/lib/record-policy";
+import { memoryWriteReason, readPolicyReason, recordPolicyReason } from "@/lib/record-policy";
 import type { Role } from "@/lib/rbac";
 import type { ToolCatalogEntry } from "@/lib/tool-registry";
 
@@ -157,6 +157,20 @@ export function withRecordPolicy(
   for (const [name, impl] of Object.entries(tools)) {
     const entry = requirements.get(name);
     const executing = impl as ExecutingTool;
+    // Memory is durable and tenant-searchable: a sensitive field that reached a
+    // transcript must not be promoted into it below administrator.
+    if (name === "memory_save" && typeof executing.execute === "function") {
+      const save = executing.execute.bind(executing);
+      out[name] = {
+        ...executing,
+        execute: async (input: { content?: string }, options: never) => {
+          const reason = memoryWriteReason(undefined, String(input?.content ?? ""), role);
+          if (reason) throw new Error(`Record policy denied: ${reason}`);
+          return save(input as never, options);
+        },
+      } as unknown as ToolSet[string];
+      continue;
+    }
     if (!entry?.connector || typeof executing.execute !== "function") {
       out[name] = impl;
       continue;
@@ -167,7 +181,7 @@ export function withRecordPolicy(
         ...executing,
         execute: async (input: never, options: never) => {
           const result = await read(input, options);
-          const reason = readPolicyReason(entry.connector, entry.action ?? name, result, role);
+          const reason = readPolicyReason(entry.connector, entry.action ?? name, result, role, input);
           if (reason) throw new Error(`Record policy denied: ${reason}`);
           return result;
         },

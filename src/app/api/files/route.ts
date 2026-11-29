@@ -11,7 +11,9 @@ import {
 import { isActiveMediaType } from "@/lib/sanitize";
 
 export async function POST(req: Request) {
-  const gate = await guard(req);
+  // The upload streams a file under its own MAX_FILE_BYTES check, so a body
+  // without a Content-Length is accepted here and nowhere else.
+  const gate = await guard(req, { allowChunked: true });
   if (gate instanceof Response) return gate;
   const tenant = orgForSession(gate);
   const owner = gate.sub;

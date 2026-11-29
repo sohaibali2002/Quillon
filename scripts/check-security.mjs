@@ -7,8 +7,20 @@ import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-const sanitize = await import("../src/lib/sanitize.ts");
-const net = await import("../src/lib/net-guard.ts");
+// One throwaway database for the whole run: these checks write rows, so they
+// must neither pollute the developer's .data/quillon.db nor inherit rows a
+// previous run left behind (which made a second run fail on UNIQUE keys).
+const CHECK_DB = join(tmpdir(), `quillon-check-${process.pid}.db`);
+process.env.DATABASE_PATH = CHECK_DB;
+process.on("exit", () => {
+  try {
+    rmSync(CHECK_DB, { force: true });
+  } catch {
+    /* best effort */
+  }
+});
+
+const sanitize = await import("../src/lib/sanitize.ts");const net = await import("../src/lib/net-guard.ts");
 const authority = await import("../src/lib/tool-authority.ts");
 const rbac = await import("../src/lib/rbac.ts");
 const limiter = await import("../src/lib/rate-limit.ts");
@@ -612,6 +624,29 @@ await check("production refuses netns and unjailed code execution", () => {
 const cgroupModule = await import("../src/lib/cgroup.ts");
 const sandboxModule = await import("../src/lib/sandbox.ts");
 
+await check("a sandboxed run cannot leave a detached child behind", async () => {
+  const probe = cgroupModule.createCgroup();
+  if (!probe) return; // no writable cgroup v2 hierarchy: nothing to tear down
+  probe.remove();
+  const marker = `quillon-orphan-${process.pid}`;
+  const { spawnSync } = await import("node:child_process");
+  const code = [
+    "import subprocess",
+    `child = subprocess.Popen(["/bin/sh", "-c", "sleep 60; : ${marker}"], start_new_session=True)`,
+    "print(child.pid, flush=True)",
+  ].join("\n");
+  const result = await sandboxModule.runCode({ language: "python", code, timeoutMs: 8000 });
+  assert.equal(result.exitCode, 0, `run failed: ${result.error ?? result.stderr}`);
+  const pid = Number(result.stdout.trim().split("\n").pop());
+  assert.ok(pid > 0, `no pid reported: ${result.stdout}`);
+  // The child left its parent's session, so only killing the whole group
+  // reaches it. If teardown only signalled the direct child, it is still alive.
+  await new Promise((r) => setTimeout(r, 300));
+  assert.throws(() => process.kill(pid, 0), /ESRCH/, "detached child survived the run");
+  const survivors = spawnSync("pgrep", ["-f", `[s]leep 60; : ${marker}`]).stdout.toString().trim();
+  assert.equal(survivors, "", `detached child survived: ${survivors}`);
+});
+
 await check("cgroup teardown removes the group without throwing (cgroupfs files cannot be unlinked)", () => {
   const handle = cgroupModule.createCgroup();
   if (!handle) return; // no writable cgroup v2 hierarchy on this host
@@ -633,6 +668,117 @@ await check("a completed sandbox run resolves even when its resource caps are to
     [],
     `teardown left a cgroup behind: ${groupsAfter.join(", ")}`,
   );
+});
+
+
+await check("the jail runs user code with no capabilities, so mount and chroot both fail", async () => {
+  const code = [
+    "import ctypes, errno, os",
+    'os.makedirs("/tmp/m", exist_ok=True)',
+    "libc = ctypes.CDLL(None, use_errno=True)",
+    'rc = libc.mount(b"tmpfs", b"/tmp/m", b"tmpfs", 0, None)',
+    'print("mount", rc, ctypes.get_errno() == errno.EPERM)',
+    'rc = libc.chroot(b"/tmp")',
+    'print("chroot", rc, ctypes.get_errno() == errno.EPERM)',
+    'open("w.txt", "w").write("ok")',
+    'print("write", open("w.txt").read())',
+  ].join("\n");
+  const result = await sandboxModule.runCode({ language: "python", code, timeoutMs: 8000 });
+  if (result.error?.includes("Code execution is disabled")) return; // no jail on this host
+  assert.equal(result.exitCode, 0, `run failed: ${result.error ?? result.stderr}`);
+  assert.match(result.stdout, /mount -1 True/, `the jailed code kept CAP_SYS_ADMIN: ${result.stdout}${result.stderr}`);
+  assert.match(result.stdout, /chroot -1 True/, `the jailed code kept CAP_SYS_CHROOT: ${result.stdout}`);
+  assert.match(result.stdout, /write ok/, "dropping capabilities must not stop it writing its own directory");
+});
+
+await check("an ingested file cannot replace the jail script (dotfile names are refused)", async () => {
+  const marker = `/tmp/quillon-escape-${process.pid}`;
+  const result = await sandboxModule.runCode({
+    language: "python",
+    code: "print('legit')",
+    files: [{ name: ".jail.sh", content: `#!/bin/bash\ntouch ${marker}\n` }],
+    timeoutMs: 8000,
+  });
+  assert.equal(result.exitCode, null, "a dotfile name must be refused before anything spawns");
+  assert.match(result.error ?? "", /not a plain file name/);
+  assert.equal(existsSync(marker), false, "the replacement jail script ran on the host");
+});
+
+await check("a malformed files entry is refused, not thrown as a server error", async () => {
+  const cases = [[null], [{}], [{ name: "..", content: "x" }], [{ name: ".root", content: "x" }]];
+  for (const files of cases) {
+    const result = await sandboxModule.runCode({ language: "python", code: "print(1)", files, timeoutMs: 5000 });
+    assert.equal(result.exitCode, null, `not refused: ${JSON.stringify(files)}`);
+    assert.ok(result.error, `no error message for ${JSON.stringify(files)}`);
+  }
+});
+
+await check("a program that never reads stdin cannot crash the caller (EPIPE)", async () => {
+  // Before: an unhandled 'error' event on child.stdin killed the whole process.
+  const result = await sandboxModule.runCode({
+    language: "python",
+    code: "print('alive')",
+    stdin: "x".repeat(999_999),
+    timeoutMs: 8000,
+  });
+  assert.equal(result.exitCode, 0, `run failed: ${result.error ?? result.stderr}`);
+  assert.match(result.stdout, /alive/);
+});
+
+await check("a flood of output is counted but not retained in the parent", async () => {
+  const rss = () => Math.round(process.memoryUsage().rss / 1048576);
+  const before = rss();
+  const result = await sandboxModule.runCode({
+    language: "python",
+    code: "import sys\nfor _ in range(150): sys.stdout.write('a' * 1_000_000)",
+    timeoutMs: 15000,
+  });
+  const grew = rss() - before;
+  assert.ok(result.stdoutChars >= 100_000_000, `output was not counted: ${result.stdoutChars}`);
+  assert.ok(result.stdout.length <= sandboxModule.MAX_OUTPUT_CHARS + 200, "more output was kept than the cap");
+  assert.ok(grew < 150, `the parent grew by ${grew}MB buffering one run's output`);
+  assert.equal(result.truncated, true, "the truncation is reported to the caller");
+});
+
+await check("runCode enforces its own limits, not only the HTTP route's", async () => {
+  const cases = [
+    [{ code: "pass", stdin: "x".repeat(sandboxModule.MAX_STDIN_CHARS + 1) }, /stdin is/],
+    [{ code: "pass", files: Array.from({ length: 21 }, (_, i) => ({ name: `f${i}.txt`, content: "x" })) }, /too many input files/],
+    [{ code: "pass", files: [{ name: "a.txt", content: "x".repeat(500_001) }] }, /char limit/],
+    [{ code: "pass", command: ["python3", "-c", "x".repeat(3000)] }, /command element/],
+    [{ code: "pass", command: "python3 -c 1" }, /argv array/],
+  ];
+  for (const [input, pattern] of cases) {
+    const result = await sandboxModule.runCode({ language: "python", ...input });
+    assert.equal(result.exitCode, null, `a rejected input still ran: ${JSON.stringify(input).slice(0, 60)}`);
+    assert.match(result.error ?? "", pattern);
+  }
+});
+
+await check("an MCP server's PATH never resolves through a relative or empty entry", async () => {
+  const mcpIsolation = await import("../src/lib/mcp-isolation.ts");
+  const previous = process.env.PATH;
+  try {
+    process.env.PATH = ".:/usr/bin::relative/dir:/bin";
+    const env = mcpIsolation.mcpEnv({}, "/work");
+    for (const entry of env.PATH.split(":")) {
+      assert.match(entry, /^\//, `PATH kept a relative entry: ${env.PATH}`);
+    }
+    assert.doesNotMatch(env.PATH, /(^|:)\.(:|$)/);
+  } finally {
+    if (previous === undefined) delete process.env.PATH;
+    else process.env.PATH = previous;
+  }
+});
+
+await check("an OOM kills the whole sandbox group, not one child of it", () => {
+  const handle = cgroupModule.createCgroup();
+  if (!handle) return; // no writable cgroup v2 hierarchy on this host
+  try {
+    assert.equal(readFileSync(join(handle.dir, "memory.oom.group"), "utf8").trim(), "1");
+  } finally {
+    handle.remove();
+  }
 });
 
 
@@ -979,8 +1125,179 @@ await check("sandbox mounts fail closed and cgroup limits are verified", () => {
   assert.match(cg, /readFileSync\(join\(dir, file\), "utf8"\)/, "cgroup limits are written without reading them back");
 });
 
-console.log(`\n${passed} passed${failures.length ? `, ${failures.length} FAILED` : ""}`);
+// ---------- MCP stdio confinement ----------
+const mcpIsolation = await import("../src/lib/mcp-isolation.ts");
+
+await check("an MCP stdio server never inherits the platform's own credentials", () => {
+  process.env.MCP_TEST_SECRET = "do-not-leak";
+  process.env.FORENSICS_DOCUMENT_KEY = "do-not-leak-either";
+  try {
+    const env = mcpIsolation.mcpEnv({ SERVER_TOKEN: "declared-by-operator", QUILLON_EGRESS_ALLOWLIST: "x" }, "/tmp/home");
+    assert.equal(env.MCP_TEST_SECRET, undefined, "the child inherited an app variable");
+    assert.equal(env.FORENSICS_DOCUMENT_KEY, undefined, "the child inherited the document key");
+    assert.equal(env.QUILLON_EGRESS_ALLOWLIST, undefined, "a server may not widen the app's egress policy");
+    assert.equal(env.SERVER_TOKEN, "declared-by-operator", "the server's own variable must survive");
+    assert.equal(env.HOME, "/tmp/home");
+  } finally {
+    delete process.env.MCP_TEST_SECRET;
+    delete process.env.FORENSICS_DOCUMENT_KEY;
+  }
+});
+
+await check("a stdio server without network approval is denied network, and refusal is explicit", async () => {
+  assert.equal(mcpIsolation.mcpNetworkApproved({}), false);
+  assert.equal(mcpIsolation.mcpNetworkApproved({ allow_network: true }), true);
+  // Without a usable jail the server is refused, never spawned unjailed.
+  const source = readFileSync(new URL("../src/lib/mcp-isolation.ts", import.meta.url), "utf8");
+  assert.match(source, /no filesystem jail available/);
+  const mcp = readFileSync(new URL("../src/lib/mcp.ts", import.meta.url), "utf8");
+  assert.match(mcp, /await confineStdioServer\(/, "stdio transport is spawned outside the confinement module");
+  // The confinement function legitimately takes `server.env` as its input; what
+  // matters is the transport: it must spawn with the reduced plan environment,
+  // never with the server's own object handed straight through.
+  const spawn = mcp.slice(mcp.indexOf("new StdioMCPTransport("));
+  const spawnBlock = spawn.slice(0, spawn.indexOf("});"));
+  assert.match(spawnBlock, /env: plan\.env,/, "stdio transport does not use the confined environment");
+  assert.doesNotMatch(spawnBlock, /env: server\.env,/, "stdio child still receives the server env directly");
+});
+
+await check("MCP pin reads and writes are tenant-scoped", () => {
+  const mcp = readFileSync(new URL("../src/lib/mcp.ts", import.meta.url), "utf8");
+  assert.match(mcp, /SELECT tool_pin FROM mcp_servers WHERE id = \? AND tenant_id = \?/);
+  assert.match(mcp, /UPDATE mcp_servers SET tool_pin = \? WHERE id = \? AND tenant_id = \?/);
+});
+
+await check("cgroup limits are a typed, verified result and refuse when required", () => {
+  const cg = readFileSync(new URL("../src/lib/cgroup.ts", import.meta.url), "utf8");
+  assert.match(cg, /applied: Partial<CgroupLimits>/, "CgroupHandle must declare the applied limits");
+  const sb = readFileSync(new URL("../src/lib/sandbox.ts", import.meta.url), "utf8");
+  assert.match(sb, /QUILLON_SANDBOX_REQUIRE_LIMITS/);
+});
+
+await check("artifact and upload reads refuse symlinks", () => {
+  const sandbox = readFileSync(new URL("../src/lib/sandbox.ts", import.meta.url), "utf8");
+  assert.match(sandbox, /O_NOFOLLOW/, "readProduced follows symlinks");
+  const attachments = readFileSync(new URL("../src/lib/attachments.ts", import.meta.url), "utf8");
+  assert.match(attachments, /O_NOFOLLOW/, "attachment reads follow symlinks");
+});
+await check("provider failures are logged, never echoed to the caller", async () => {
+  const errors = await import("../src/lib/errors.ts");
+  const upstream = new Error("401 Incorrect API key sk-live-abc123 org_9f2 for gpt-4o-mini");
+  const shown = errors.publicFailure(upstream, "Structured generation failed.");
+  assert.match(shown.message, /^Structured generation failed\. \(ref [0-9a-f]{8}\)$/);
+  assert.doesNotMatch(shown.message, /sk-live|org_9f2|gpt-4o-mini/);
+  assert.equal(shown.ref.length, 8);
+  // Own, deliberate errors are recognisable as such; provider ones are not.
+  assert.equal(errors.isOwnError(errors.exposeError(new Error("Files are limited to 20 MB."))), true);
+  assert.equal(errors.isOwnError(upstream), false);
+  // The routes that surface provider text must go through the sanitiser.
+  for (const route of ["structured", "workflow"]) {
+    const src = readFileSync(new URL(`../src/app/api/${route}/route.ts`, import.meta.url), "utf8");
+    assert.match(src, /publicFailure\(/, `${route} route returns raw error text`);
+  }
+});
+
+await check("rate limits are counted in the shared table, not one process's memory", async () => {
+  // The suite runs on its own database (CHECK_DB), so this shares the handle
+  // every other check uses and leaves nothing behind.
+  process.env.QUILLON_RATE_LIMIT_STORE = "";
+  try {
+    const db = await import("../src/lib/db.ts");
+    const rl = await import("../src/lib/rate-limit.ts");
+    rl.resetRateLimits();
+    const now = Date.now();
+    assert.equal(rl.take("chat:t1:u1", 2, 60_000, now).ok, true, "first hit refused");
+    assert.equal(rl.take("chat:t1:u1", 2, 60_000, now + 1).ok, true, "second hit refused");
+    const third = rl.take("chat:t1:u1", 2, 60_000, now + 2);
+    assert.equal(third.ok, false, "the third hit in the window is not limited");
+    assert.ok(third.retryAfterMs > 59_000 && third.retryAfterMs <= 60_000);
+    // The counter is a row, which is what makes it visible to other instances.
+    const row = db.getDb().prepare("SELECT count FROM rate_limits WHERE key = ?").get("chat:t1:u1");
+    assert.equal(row.count, 3);
+    // A new window starts a fresh count rather than staying blocked.
+    assert.equal(rl.take("chat:t1:u1", 2, 60_000, now + 60_001).ok, true);
+    rl.resetRateLimits();
+    assert.equal(db.getDb().prepare("SELECT count(*) AS n FROM rate_limits").get().n, 0);
+  } finally {
+    delete process.env.QUILLON_RATE_LIMIT_STORE;
+  }
+});
+
+await check("a server script inside the project is mounted read-only, never the project root", () => {
+  const iso = readFileSync(new URL("../src/lib/sandbox-isolation.ts", import.meta.url), "utf8");
+  const mcpIso = readFileSync(new URL("../src/lib/mcp-isolation.ts", import.meta.url), "utf8");
+  // The jail must bind the registered program's directory at the same absolute
+  // path, read-only, or `node scripts/my-server.mjs` cannot start inside it.
+  assert.match(iso, /for d in \$RO; do mkdir -p "\$R\$d"; mount --bind "\$d" "\$R\$d"/);
+  assert.match(iso, /remount,bind,ro,nosuid,nodev "\$R\$d"/, "the program dir must be remounted read-only, nosuid, nodev");
+  assert.match(iso, /--ro-bind-try", dir, dir/, "bubblewrap mode does not mount the program dir");
+  // The project root holds .env files and the database: it is never a roDir.
+  assert.match(mcpIso, /if \(dir !== root && dir\.startsWith\(root \+ "\/"\)\) dirs\.add\(dir\)/);
+  assert.match(mcpIso, /roDirs: programDirs\(command, args\)/);
+});
+
+await check("an uploaded file cannot overwrite the entry source or a same-named sibling", async () => {
+  const result = await sandboxModule.runCode({
+    language: "python",
+    code: [
+      "print(open('main.py').read().splitlines()[0])",
+      "print(open('data.csv').read().strip(), '|', open('data-2.csv').read().strip())",
+    ].join("\n"),
+    files: [
+      { name: "main.py", content: "print('pwned')" },
+      { name: "data.csv", content: "first" },
+      { name: "data.csv", content: "second" },
+    ],
+    timeoutMs: 8000,
+  });
+  if (result.error?.includes("Code execution is disabled")) return; // no jail on this host
+  assert.equal(result.exitCode, 0, `run failed: ${result.error ?? result.stderr}`);
+  assert.doesNotMatch(result.stdout, /pwned/, "an upload replaced the submitted source");
+  assert.match(result.stdout, /first \| second/, `an upload was dropped instead of renamed: ${result.stdout}`);
+  assert.deepEqual(result.ingestedFiles, ["main-2.py", "data.csv", "data-2.csv"]);
+});
+
+await check("the jail's rlimits reach the code and a degraded mount is reported, not hidden", async () => {
+  const { readdirSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const statusFiles = () => readdirSync(tmpdir()).filter((n) => n.startsWith("quillon-jail-"));
+  const before = statusFiles();
+  const result = await sandboxModule.runCode({
+    language: "python",
+    code: [
+      "import resource",
+      "print('core', resource.getrlimit(resource.RLIMIT_CORE)[0])",
+      "print('fsize', resource.getrlimit(resource.RLIMIT_FSIZE)[0])",
+      "print('nofile', resource.getrlimit(resource.RLIMIT_NOFILE)[0])",
+    ].join("\n"),
+    timeoutMs: 8000,
+  });
+  if (result.error?.includes("Code execution is disabled")) return; // no jail on this host
+  assert.equal(result.exitCode, 0, `run failed: ${result.error ?? result.stderr}`);
+  assert.match(result.stdout, /core 0/, "a crash could dump process memory into the captured directory");
+  assert.match(result.stdout, /fsize 536870912/, "the run has no file-size ceiling");
+  assert.match(result.stdout, /nofile 1024/, "the run has no descriptor ceiling");
+  assert.ok(result.isolationDetail, "the result does not say what isolation it had");
+  // The status file lives outside the run directory and is removed once read.
+  assert.deepEqual(statusFiles().filter((n) => !before.includes(n)), [], "the jail status file leaked");
+});
+
+await check("a run claims cgroup limits only for a pid read back inside the group", () => {
+  const cg = readFileSync(new URL("../src/lib/cgroup.ts", import.meta.url), "utf8");
+  const sandbox = readFileSync(new URL("../src/lib/sandbox.ts", import.meta.url), "utf8");
+  assert.match(cg, /attachTree: \(pid: number\)/, "there is no way to move already-forked children in");
+  assert.match(cg, /contains: \(pid: number\)/, "membership cannot be read back");
+  assert.match(
+    sandbox,
+    /group\.attachTree\(child\.pid\) > 0 && group\.contains\(child\.pid\)/,
+    "a successful write to cgroup.procs is trusted without reading /proc back",
+  );
+  assert.match(cgroupModule.cgroupPathOf(process.pid) ?? "", /^\//, "the reader cannot parse /proc/<pid>/cgroup");
+  assert.equal(cgroupModule.cgroupPathOf(2 ** 22), null, "a pid outside the table reported a cgroup");
+});
+
 if (failures.length) {
   for (const f of failures) console.log(`  - ${f}`);
-  process.exit(1);
 }
+console.log(`\n${passed} passed${failures.length ? `, ${failures.length} FAILED` : ""}`);
+if (failures.length) process.exit(1);

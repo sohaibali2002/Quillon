@@ -258,8 +258,27 @@ function tokenize(text: string): string[] {
     .toLowerCase()
     .replace(/[^a-z0-9 ]/g, " ")
     .split(/\s+/)
-    .filter((t) => t.length > 2);
+    .filter((t) => t.length > 2 && !STOPWORDS.has(t));
 }
+
+/**
+ * Words that carry no retrieval signal. A query made only of these has no
+ * meaningful tokens, and returning the metadata-filtered corpus for it would
+ * present unrelated decisions as precedent.
+ */
+const STOPWORDS = new Set([
+  "the", "and", "for", "with", "that", "this", "from", "was", "were", "are", "but", "not", "all", "any",
+  "its", "his", "her", "their", "our", "you", "your", "has", "have", "had", "does", "did", "can", "may",
+  "will", "would", "should", "could", "been", "being", "than", "then", "when", "what", "which", "who",
+  "why", "how", "into", "out", "over", "under", "about", "also", "such", "some", "more", "most", "other",
+]);
+
+/**
+ * Minimum BM25 score for a hit to count as precedent. A record is retrieved on
+ * lexical relevance, not on the metadata filter alone: filters narrow the
+ * corpus, they do not make an unrelated decision relevant.
+ */
+const MIN_RELEVANCE = 1;
 
 function bm25(docs: string[][], query: string[], k1 = 1.4, b = 0.75): number[] {
   const N = docs.length;
@@ -304,6 +323,9 @@ export function searchCorpus(query: string, filters: CorpusFilters, decisions: P
   if (filtered.length === 0) return [];
 
   const queryTokens = tokenize(query);
+  // No meaningful tokens means no query: an explicit empty result, never a
+  // metadata-only list dressed up as precedent.
+  if (queryTokens.length === 0) return [];
   const docs = filtered.map((d) => {
     const groundText = groundHolding(d, filters.ground);
     const weighted = [
@@ -320,7 +342,10 @@ export function searchCorpus(query: string, filters: CorpusFilters, decisions: P
   const hits: PrecedentHit[] = [];
   filtered.forEach((record, i) => {
     const ground = groundHolding(record, filters.ground);
-    const lexical = queryTokens.length === 0 ? 0 : scores[i] ?? 0;
+    const lexical = scores[i] ?? 0;
+    // Zero lexical relevance is not precedent: the metadata filter only
+    // narrowed the corpus. A hit must also clear MIN_RELEVANCE.
+    if (lexical <= 0 || lexical < MIN_RELEVANCE) return;
     const metadataBonus = (filters.ground && ground?.ground === filters.ground ? 2 : 0) + (ground?.passage ? 0.5 : 0);
     hits.push({
       decisionId: record.id,

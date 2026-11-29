@@ -30,6 +30,10 @@ import {
   deleteDecision,
   deleteDocument,
   dispositionSummary,
+  documentAccessLog,
+  documentRetentionDays,
+  purgeExpiredDocuments,
+  setDocumentScope,
   ForensicsError,
   getDebriefRun,
   getDocument,
@@ -90,9 +94,19 @@ const schema = z.discriminatedUnion("op", [
     filename: z.string().trim().min(1).max(300),
     text: z.string().min(20).max(MAX_TEXT),
     pursuitId: z.string().trim().max(120).optional(),
+    accessScope: z.enum(["tenant", "pursuit"]).optional(),
+    subjects: z.array(z.string().trim().min(1).max(200)).max(50).optional(),
     attestation: attestationSchema,
   }),
   z.object({ op: z.literal("delete-document"), id: z.string().min(1) }),
+  z.object({
+    op: z.literal("document-scope"),
+    id: z.string().min(1),
+    scope: z.enum(["tenant", "pursuit"]),
+    subjects: z.array(z.string().trim().min(1).max(200)).max(50).optional(),
+  }),
+  z.object({ op: z.literal("document-access"), id: z.string().min(1) }),
+  z.object({ op: z.literal("purge-retention") }),
   z.object({ op: z.literal("criteria"), rfpDocumentId: z.string().min(1) }),
   z.object({ op: z.literal("lint"), documentId: z.string().min(1), rfpDocumentId: z.string().optional() }),
   z.object({
@@ -180,16 +194,19 @@ function bad(message: string, issues?: unknown) {
 export async function GET(req: Request) {
   const gate = await guard(req, { role: "viewer" });
   if (gate instanceof Response) return gate;
-  const { tenant } = principalForSession(gate);
+  const { tenant, owner } = principalForSession(gate);
   const admin = isAdmin(gate);
   const decisions = listDecisions(2000);
   return Response.json({
-    documents: listDocuments(tenant).map((doc) => ({
+    documents: listDocuments(tenant, undefined, { actor: owner, admin }).map((doc) => ({
       id: doc.id,
       kind: doc.kind,
       filename: doc.filename,
       origin: doc.origin,
       pursuitId: doc.pursuit_id,
+      accessScope: doc.access_scope,
+      attestedBy: doc.attested_by,
+      textPurgedAt: doc.text_purged_at,
       protectiveOrder: doc.protective_order,
       contentHash: doc.content_hash,
       createdAt: doc.created_at,
@@ -215,6 +232,7 @@ export async function POST(req: Request) {
   const body = parsed.data;
   const principal = principalForSession(gate);
   const { tenant, owner } = principal;
+  const access = { actor: owner, admin: isAdmin(gate) };
 
   try {
     switch (body.op) {
@@ -223,6 +241,8 @@ export async function POST(req: Request) {
           tenant,
           actor: owner,
           pursuitId: body.pursuitId,
+          accessScope: body.accessScope,
+          subjects: body.subjects,
           submission: {
             kind: body.kind,
             filename: body.filename,
@@ -239,18 +259,34 @@ export async function POST(req: Request) {
         return Response.json({ document: saved.document, sharesIntoCorpus: saved.sharesIntoCorpus });
       }
       case "delete-document": {
-        deleteDocument(tenant, body.id);
-        auditStrict(req, gate, "forensics.document.delete", body.id, {});
+        deleteDocument(tenant, body.id, access.actor);
+        auditStrict(req, gate, "forensics.document.delete", body.id, { erased: true });
         return Response.json({ ok: true });
       }
+      case "document-scope": {
+        if (!isAdmin(gate)) return Response.json({ error: { message: "Only an admin may change who can read a document." } }, { status: 403 });
+        setDocumentScope(tenant, body.id, owner, body.scope, body.subjects ?? []);
+        auditStrict(req, gate, "forensics.document.scope", body.id, { scope: body.scope, subjects: body.subjects?.length ?? 0 });
+        return Response.json({ ok: true });
+      }
+      case "document-access": {
+        const { document } = getDocument(tenant, body.id, access);
+        return Response.json({ document: { id: document.id, accessScope: document.access_scope, attestedBy: document.attested_by }, access: documentAccessLog(tenant, body.id) });
+      }
+      case "purge-retention": {
+        if (!isAdmin(gate)) return Response.json({ error: { message: "Only an admin may run the retention purge." } }, { status: 403 });
+        const result = purgeExpiredDocuments(tenant);
+        auditStrict(req, gate, "forensics.document.retention", tenant, result);
+        return Response.json({ ...result, retentionDays: documentRetentionDays() });
+      }
       case "criteria": {
-        const { text } = getDocument(tenant, body.rfpDocumentId);
+        const { text } = getDocument(tenant, body.rfpDocumentId, access);
         const criteria = extractCriteria(text);
         return Response.json({ criteria, count: criteria.length });
       }
       case "lint": {
-        const { text } = getDocument(tenant, body.documentId);
-        const criteria = body.rfpDocumentId ? extractCriteria(getDocument(tenant, body.rfpDocumentId).text) : [];
+        const { text } = getDocument(tenant, body.documentId, access);
+        const criteria = body.rfpDocumentId ? extractCriteria(getDocument(tenant, body.rfpDocumentId, access).text) : [];
         const report = lintProposal({ text, criteria });
         audit(req, gate, "forensics.lint", body.documentId, { verdict: report.verdict, concealed: report.concealed.length });
         return Response.json({ report });
@@ -272,8 +308,8 @@ export async function POST(req: Request) {
         return Response.json({ ok: true });
       }
       case "twin": {
-        const proposal = getDocument(tenant, body.proposalDocumentId).text;
-        const rfp = body.rfpDocumentId ? getDocument(tenant, body.rfpDocumentId).text : "";
+        const proposal = getDocument(tenant, body.proposalDocumentId, access).text;
+        const rfp = body.rfpDocumentId ? getDocument(tenant, body.rfpDocumentId, access).text : "";
         const criteria = (body.criteria as Criterion[] | undefined) ?? (rfp ? extractCriteria(rfp) : []);
         if (criteria.length === 0) return bad("Supply Section M criteria or an RFP document.");
         const report = await runTwin({ proposal, criteria, rfp, decisions: listDecisions(500), scheme: schemeOf(rfp), modelId: body.modelId });
@@ -289,12 +325,12 @@ export async function POST(req: Request) {
         return Response.json({ runId: run.id, report });
       }
       case "debrief": {
-        const proposal = getDocument(tenant, body.proposalDocumentId).text;
-        const debrief = getDocument(tenant, body.debriefDocumentId).text;
-        const rfp = body.rfpDocumentId ? getDocument(tenant, body.rfpDocumentId).text : "";
+        const proposal = getDocument(tenant, body.proposalDocumentId, access).text;
+        const debrief = getDocument(tenant, body.debriefDocumentId, access).text;
+        const rfp = body.rfpDocumentId ? getDocument(tenant, body.rfpDocumentId, access).text : "";
         const criteria = (body.criteria as Criterion[] | undefined) ?? (rfp ? extractCriteria(rfp) : []);
         if (criteria.length === 0) return bad("Supply Section M criteria or an RFP document.");
-        const awardeeExcerpts = body.awardeeExcerptDocumentId ? getDocument(tenant, body.awardeeExcerptDocumentId).text : undefined;
+        const awardeeExcerpts = body.awardeeExcerptDocumentId ? getDocument(tenant, body.awardeeExcerptDocumentId, access).text : undefined;
         const report = analyseDebrief({ proposal, debrief, criteria, awardeeExcerpts, decisions: listDecisions(500) });
         const predictions = findOutcomePredictions(JSON.stringify(report));
         if (predictions.length > 0) return bad("A report may not contain outcome predictions.", predictions);

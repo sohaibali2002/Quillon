@@ -52,6 +52,8 @@ const addSchema = z
     command: z.string().trim().min(1).optional(),
     args: z.array(z.string()).max(50).optional(),
     env: z.record(z.string(), z.string()).optional(),
+    /** Explicit operator grant for a stdio server to reach the network. */
+    allowNetwork: z.boolean().optional(),
   })
   .strict();
 

@@ -276,18 +276,63 @@ export function gateFindings(findings: TwinFinding[], proposal: string): { kept:
   return { kept, discarded };
 }
 
-function ratingFor(findings: TwinFinding[], scheme: string[]): { rating: string | null; basis: string } {
+/**
+ * How one severity maps onto one scheme, as indexes into the scheme. Every
+ * scheme Quillon recognises is stored best-to-worst, so the last entry is the
+ * worst rating and the first is the best: a deficiency must land on the worst
+ * rating, never on the first entry.
+ */
+type RatingIndexes = { strengthsOnly: number; weakness: number; significantWeakness: number; deficiency: number };
+
+const RATING_TABLES: Record<string, RatingIndexes> = {
+  // LPTA: anything short of a significant weakness stays acceptable.
+  "acceptable|unacceptable": { strengthsOnly: 0, weakness: 0, significantWeakness: 1, deficiency: 1 },
+  "pass|fail": { strengthsOnly: 0, weakness: 0, significantWeakness: 1, deficiency: 1 },
+  // Adjectival, FAR 15.305 style: a significant weakness is marginal and a
+  // deficiency is unacceptable, whatever the otherwise positive findings.
+  "outstanding|good|acceptable|marginal|unacceptable": {
+    strengthsOnly: 0,
+    weakness: 1,
+    significantWeakness: 3,
+    deficiency: 4,
+  },
+  // Color schemes: blue/purple are the best tiers, yellow a significant
+  // weakness, red a deficiency.
+  "blue|purple|green|yellow|red": { strengthsOnly: 0, weakness: 2, significantWeakness: 3, deficiency: 4 },
+};
+
+/** Recognise a scheme by its own entries, ignoring order-insensitive noise. */
+export function ratingTableFor(scheme: string[]): RatingIndexes {
+  const key = scheme.map((s) => s.trim().toLowerCase()).join("|");
+  const known = RATING_TABLES[key];
+  if (known) return known;
+  // An unrecognised scheme is read positionally, best first: the first entry is
+  // the best rating and the last is the worst. Never claim the best entry for a
+  // significant weakness or a deficiency.
+  const last = scheme.length - 1;
+  return {
+    strengthsOnly: 0,
+    weakness: Math.max(0, Math.min(last, Math.floor(last / 2))),
+    significantWeakness: Math.max(0, last - 1),
+    deficiency: last,
+  };
+}
+
+/**
+ * The rating a set of findings earns under the RFP's own scheme. Exported so
+ * the scheme tables can be tested directly: a deficiency must never produce a
+ * best-tier rating under any scheme.
+ */
+export function ratingFor(findings: TwinFinding[], scheme: string[]): { rating: string | null; basis: string } {
   if (scheme.length === 0) return { rating: null, basis: "The RFP rating scheme was not supplied, so no rating is assigned." };
   const observed = findings.map((f) => f.class);
   if (observed.length === 0) return { rating: null, basis: "No findings were recorded for this factor." };
   const worst = observed.reduce((rank, cls) => Math.max(rank, FINDING_RANK[cls]), 0);
-  const best = scheme[scheme.length - 1];
-  const worstRating = scheme[0];
+  const table = ratingTableFor(scheme);
+  const index =
+    worst >= 3 ? table.deficiency : worst === 2 ? table.significantWeakness : worst === 1 ? table.weakness : table.strengthsOnly;
   const basis = `${observed.filter((c) => c === "strength").length} strength(s), ${observed.filter((c) => c === "weakness").length} weakness(es), ${observed.filter((c) => c === "significant weakness").length} significant weakness(es), ${observed.filter((c) => c === "deficiency").length} deficiency(ies) under the RFP's own scheme.`;
-  if (worst >= 3) return { rating: worstRating ?? null, basis };
-  if (worst === 2) return { rating: scheme[Math.min(scheme.length - 1, 1)] ?? null, basis };
-  if (worst === 1) return { rating: scheme[Math.floor((scheme.length - 1) / 2)] ?? null, basis };
-  return { rating: best ?? null, basis };
+  return { rating: scheme[Math.max(0, Math.min(scheme.length - 1, index))] ?? null, basis };
 }
 
 export interface TwinRunResult extends TwinReport {

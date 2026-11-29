@@ -7,6 +7,7 @@
 // a file, every read path requires that identity, and file bytes live under a
 // per-file directory written with O_NOFOLLOW so a planted symlink cannot
 // redirect a write or a read outside the store.
+import { constants } from "node:fs";
 import { mkdir, open, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -88,6 +89,54 @@ export function mediaTypeMatchesSignature(mediaType: string, head: Uint8Array): 
 
 export type UploadedFile = { id: string; filename: string; mediaType: string; bytes: number };
 
+/** Container formats whose members are expanded by any reader downstream. */
+const ZIP_BASED = new Set([
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  "application/zip",
+]);
+const ZIP_LIMITS = { maxUncompressed: 200 * 1024 * 1024, maxRatio: 120, maxEntries: 5_000 };
+
+/**
+ * Decompression-bomb screen for zip-based documents (docx, xlsx, pptx).
+ *
+ * An archive can be 20 MB on disk and expand to tens of gigabytes, or hold
+ * hundreds of thousands of members; either takes down whatever opens it. The
+ * local file headers carry the declared sizes, so the whole archive is refused
+ * before anything expands it, and a lying header is caught by the cap on the
+ * number of entries and the byte budget of the scan itself.
+ */
+export function archiveBombReason(mediaType: string, data: Uint8Array): string | null {
+  if (!ZIP_BASED.has(mediaType.toLowerCase().split(";")[0].trim())) return null;
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  let offset = 0;
+  let entries = 0;
+  let uncompressed = 0;
+  while (offset + 30 <= data.byteLength && view.getUint32(offset, true) === 0x04034b50) {
+    const flags = view.getUint16(offset + 6, true);
+    const compressed = view.getUint32(offset + 18, true);
+    const raw = view.getUint32(offset + 22, true);
+    const nameLength = view.getUint16(offset + 26, true);
+    const extraLength = view.getUint16(offset + 28, true);
+    entries += 1;
+    if (entries > ZIP_LIMITS.maxEntries) return `the archive holds more than ${ZIP_LIMITS.maxEntries} members`;
+    // Sizes are only trusted when the streaming bit is clear; otherwise the
+    // cap below still bounds the work by member count and archive size.
+    if ((flags & 0x08) === 0) {
+      uncompressed += raw;
+      if (uncompressed > ZIP_LIMITS.maxUncompressed) {
+        return `the archive expands to more than ${ZIP_LIMITS.maxUncompressed / (1024 * 1024)} MB`;
+      }
+      if (compressed > 0 && raw / compressed > ZIP_LIMITS.maxRatio) {
+        return `a member expands more than ${ZIP_LIMITS.maxRatio}x`;
+      }
+    }
+    offset += 30 + nameLength + extraLength + compressed;
+  }
+  return null;
+}
+
 async function writeUploadFile(id: string, data: Uint8Array): Promise<void> {
   await mkdir(UPLOAD_DIR, { recursive: true });
   // "wx" fails if the path exists (including as a symlink — it does not follow
@@ -117,6 +166,8 @@ export async function saveUpload(input: {
   if (!mediaTypeMatchesSignature(input.mediaType, input.data.subarray(0, 8))) {
     throw new Error(`File contents do not match the declared type ${input.mediaType}.`);
   }
+  const bomb = archiveBombReason(input.mediaType, input.data);
+  if (bomb) throw new Error(`Archive refused: ${bomb}.`);
   const tenant = tenantScope(input.tenant);
   const ownerId = input.ownerId ?? "anonymous";
   await mkdir(UPLOAD_DIR, { recursive: true });
@@ -154,8 +205,19 @@ export async function readUpload(
   if (!row || row.tenant_id !== tenant || row.owner_id !== identity.owner) return null;
   try {
     const meta = JSON.parse(await readFile(path.join(UPLOAD_DIR, `${id}.json`), "utf8")) as UploadedFile;
-    const data = await readFile(path.join(UPLOAD_DIR, id));
-    return { meta, data };
+    // Read through a descriptor opened with O_NOFOLLOW and verify it is a
+    // regular file: a symlink swapped in for the upload (or for its metadata)
+    // after the write must not be followed to /etc/passwd or the app database.
+    const handle = await open(path.join(UPLOAD_DIR, id), constants.O_RDONLY | constants.O_NOFOLLOW);
+    try {
+      const info = await handle.stat();
+      if (!info.isFile()) return null;
+      if (info.size > MAX_FILE_BYTES) return null;
+      const data = await handle.readFile();
+      return { meta, data };
+    } finally {
+      await handle.close().catch(() => {});
+    }
   } catch {
     return null;
   }

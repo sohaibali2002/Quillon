@@ -93,17 +93,36 @@ function allowedByOperator(connector: string, needle: string): boolean {
  * Why this read result may not reach the model, or null. Reads were previously
  * unrestricted, so a member could ask a connector for an employee record and
  * the response — salary, bank account, SSN — went straight into the prompt and
- * the transcript. Only the sensitive-field names are checked here; ordinary
- * opportunity and ticket payloads do not carry them.
+ * the transcript.
+ *
+ * Three layers, because a read can leak by any of them:
+ *   1. record level — asking for a payroll/employee record at all;
+ *   2. field level — the response carrying a restricted field name;
+ *   3. the query itself — a search or export filtered on a restricted field.
  */
 export function readPolicyReason(
   connector: string | undefined,
   action: string,
   result: unknown,
   role: Role,
+  input?: unknown,
 ): string | null {
   if (!connector || role === "admin") return null;
   if (!RESTRICTED_CONNECTORS.has(connector)) return null;
+
+  const records = RESTRICTED_RECORDS[connector] ?? [];
+  // Record level: the action or the query names a restricted record type, so
+  // the read is refused even when the response happens to be empty (counts and
+  // existence checks are themselves disclosure).
+  const askedKeys: string[] = [];
+  collect(input ?? {}, 0, askedKeys, []);
+  for (const raw of [action, ...askedKeys]) {
+    for (const token of tokens(String(raw))) {
+      if (!records.includes(token)) continue;
+      if (allowedByOperator(connector, token)) continue;
+      return `${connector} ${token} records are administrator-only; "${action}" would read one.`;
+    }
+  }
 
   const keys: string[] = [];
   collect(result, 0, keys, []);
@@ -113,6 +132,22 @@ export function readPolicyReason(
       if (allowedByOperator(connector, token)) continue;
       return `the read returned the restricted field "${key}"; "${action}" results are administrator-only.`;
     }
+  }
+  return null;
+}
+
+/**
+ * Why a memory (or summary) write may not store this text, or null. Memory is
+ * durable and searchable by the whole tenant, so a sensitive field that reached
+ * a transcript must not be promoted into it by a member.
+ */
+export function memoryWriteReason(connector: string | undefined, text: string, role: Role): string | null {
+  if (role === "admin") return null;
+  const haystack = `${connector ?? ""} ${text}`.toLowerCase();
+  for (const token of haystack.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase().match(/[a-z0-9_]+/g) ?? []) {
+    if (!RESTRICTED_FIELDS.test(token)) continue;
+    if (allowedByOperator(connector ?? "", token)) continue;
+    return `memory may not store the restricted field "${token}" below administrator.`;
   }
   return null;
 }

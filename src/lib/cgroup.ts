@@ -10,8 +10,8 @@
 // read-only /sys/fs/cgroup, so the sandbox stays correct (timeout + output caps
 // + the OS jail) without it. The result says whether limits were actually
 // applied so callers can report it instead of implying protection it lacks.
-import { mkdirSync, readFileSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, readdirSync, readFileSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
+import { join, basename } from "node:path";
 import { randomUUID } from "node:crypto";
 
 const ROOT = "/sys/fs/cgroup";
@@ -42,7 +42,52 @@ export type CgroupHandle = {
   /** Blocks until the group is empty, or gives up after `ms`. */
   waitEmpty: (ms: number) => boolean;
   remove: () => void;
+  /**
+   * Moves a pid and everything it has already forked into the group, returning
+   * how many moves the kernel accepted. Children inherit the group, so this
+   * catches the ones that started between spawn and attach.
+   */
+  attachTree: (pid: number) => number;
+  /** True when /proc says the pid is inside this group right now. */
+  contains: (pid: number) => boolean;
 };
+
+/** The cgroup v2 path a live pid belongs to (e.g. "/" or "/a/b"), or null. */
+export function cgroupPathOf(pid: number): string | null {
+  try {
+    const line = readFileSync(`/proc/${pid}/cgroup`, "utf8")
+      .split("\n")
+      .find((l) => l.startsWith("0::"));
+    return line ? line.slice(3) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** A pid plus the descendants visible through /proc/<pid>/task/<tid>/children. */
+function descendants(pid: number): number[] {
+  const seen = [pid];
+  const queue = [pid];
+  while (queue.length > 0 && seen.length < 512) {
+    const parent = queue.pop() as number;
+    try {
+      for (const tid of readdirSync(`/proc/${parent}/task`)) {
+        const kids = readFileSync(`/proc/${parent}/task/${tid}/children`, "utf8").trim();
+        if (!kids) continue;
+        for (const raw of kids.split(/\s+/)) {
+          const kid = Number(raw);
+          if (kid > 0 && !seen.includes(kid)) {
+            seen.push(kid);
+            queue.push(kid);
+          }
+        }
+      }
+    } catch {
+      /* the process exited between listing and reading */
+    }
+  }
+  return seen;
+}
 
 /** cgroup v2 exists and this process may create a child group. */
 export function cgroupAvailable(): boolean {
@@ -97,6 +142,9 @@ export function createCgroup(limits: CgroupLimits = DEFAULT_LIMITS): CgroupHandl
   }
   if (limits.memoryBytes > 0) enforce("memory.max", String(limits.memoryBytes), "memoryBytes", limits.memoryBytes);
   write("memory.swap.max", "0");
+  // One OOM kill for the group, not an arbitrary child: without this the kernel
+  // may kill the interpreter and leave its forked children running in the group.
+  write("memory.oom.group", "1");
   if (limits.pids > 0) enforce("pids.max", String(limits.pids), "pids", limits.pids);
   if (limits.cpuQuota > 0) {
     enforce("cpu.max", `${limits.cpuQuota} ${limits.cpuPeriod}`, "cpuQuota", limits.cpuQuota);
@@ -131,18 +179,26 @@ export function createCgroup(limits: CgroupLimits = DEFAULT_LIMITS): CgroupHandl
     return false;
   };
 
+  const attachPid = (pid: number) => {
+    try {
+      writeFileSync(join(dir, "cgroup.procs"), String(pid));
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
   return {
     dir,
     applied,
     waitEmpty,
-    attach: (pid: number) => {
-      try {
-        writeFileSync(join(dir, "cgroup.procs"), String(pid));
-        return true;
-      } catch {
-        return false;
-      }
+    attach: attachPid,
+    attachTree: (pid: number) => {
+      let moved = 0;
+      for (const target of descendants(pid)) if (attachPid(target)) moved++;
+      return moved;
     },
+    contains: (pid: number) => (cgroupPathOf(pid) ?? "").endsWith(`/${basename(dir)}`),
     remove: () => {
       try {
         writeFileSync(join(dir, "cgroup.kill"), "1");

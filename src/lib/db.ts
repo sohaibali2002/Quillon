@@ -12,6 +12,15 @@ const DB_FILE = process.env.DATABASE_PATH?.trim() || path.join(DATA_DIR, "quillo
 
 let db: DatabaseSync | null = null;
 
+/**
+ * The already-open handle, or null when nothing has needed the database yet.
+ * Lets a caller share state *if* the database is in use without forcing a file
+ * to be created (the pure security checks import rate-limit.ts with no DB).
+ */
+export function openDb(): DatabaseSync | null {
+  return db;
+}
+
 export function getDb(): DatabaseSync {
   if (db) return db;
 
@@ -623,6 +632,59 @@ const MIGRATIONS = [
       CREATE INDEX IF NOT EXISTS brand_kits_tenant ON brand_kits (tenant_id, updated_at);
       CREATE INDEX IF NOT EXISTS doc_templates_tenant ON doc_templates (tenant_id, created_at);
       CREATE INDEX IF NOT EXISTS jobs_tenant ON jobs (tenant_id, created_at);
+    `,
+  },
+  {
+    id: 23,
+    name: "forensics-document-confidentiality",
+    sql: `
+      -- Sealed text replaces the plaintext column; 'text' is kept (empty) so
+      -- legacy rows can be migrated in place on first read.
+      ALTER TABLE forensics_documents ADD COLUMN text_sealed TEXT NOT NULL DEFAULT '';
+      ALTER TABLE forensics_documents ADD COLUMN key_id TEXT NOT NULL DEFAULT '';
+      ALTER TABLE forensics_documents ADD COLUMN access_scope TEXT NOT NULL DEFAULT 'tenant';
+      ALTER TABLE forensics_documents ADD COLUMN attested_by TEXT NOT NULL DEFAULT '';
+      ALTER TABLE forensics_documents ADD COLUMN attestation_claim_json TEXT NOT NULL DEFAULT '{}';
+      ALTER TABLE forensics_documents ADD COLUMN text_purged_at TEXT;
+      CREATE TABLE IF NOT EXISTS forensics_document_acl (
+        tenant_id TEXT NOT NULL,
+        document_id TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        granted_by TEXT NOT NULL,
+        granted_at TEXT NOT NULL,
+        PRIMARY KEY (tenant_id, document_id, subject)
+      );
+      CREATE TABLE IF NOT EXISTS forensics_document_access (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        document_id TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        action TEXT NOT NULL,
+        at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS forensics_document_access_doc ON forensics_document_access (tenant_id, document_id, at);
+    `,
+  },
+  {
+    id: 24,
+    name: "mcp-stdio-network-approval",
+    sql: `
+      -- 0 denies the child any outbound network; 1 is an explicit operator grant.
+      ALTER TABLE mcp_servers ADD COLUMN allow_network INTEGER NOT NULL DEFAULT 0;
+    `,
+  },
+  {
+    id: 25,
+    name: "shared-rate-limits",
+    sql: `
+      -- Rate limits live here, not in one process's memory, so every instance
+      -- behind the load balancer counts the same caller in the same window.
+      CREATE TABLE IF NOT EXISTS rate_limits (
+        key TEXT PRIMARY KEY,
+        count INTEGER NOT NULL,
+        reset_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS rate_limits_reset ON rate_limits (reset_at);
     `,
   },
 ];

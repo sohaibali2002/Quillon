@@ -11,6 +11,7 @@ import { z } from "zod";
 import { resolveModelAny as resolveModel } from "@/lib/models";
 
 import { guard, capabilitySubject } from "@/lib/guard";
+import { publicFailure } from "@/lib/errors";
 import { enforceRateLimit } from "@/lib/rate-limit";
 export const maxDuration = 30;
 
@@ -86,10 +87,8 @@ export async function POST(req: Request) {
       finishReason: result.finishReason,
     });
   } catch (e) {
-    console.error("structured error:", e);
-    return Response.json(
-      { error: { message: e instanceof Error ? e.message : "Structured generation failed." } },
-      { status: 502 },
-    );
+    // Provider text stays in the log; the caller gets the fallback and a ref.
+    const failure = publicFailure(e, "Structured generation failed.");
+    return Response.json({ error: { code: "upstream_error", ...failure } }, { status: 502 });
   }
 }

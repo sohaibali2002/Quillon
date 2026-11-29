@@ -2,9 +2,12 @@
 //
 // A fixed window per (route, identity) is enough to stop one caller from
 // exhausting model budget, connector quota or the transaction engine: the goal
-// is bounding abuse, not shaping traffic. State lives in this process, so a
-// multi-instance deployment must move the same table to Redis — the interface
-// is deliberately one function so that swap stays local.
+// is bounding abuse, not shaping traffic. The window is kept in the app
+// database so every instance behind a load balancer counts the same caller;
+// QUILLON_RATE_LIMIT_STORE=memory switches to a per-process map for a single
+// container or a check that must not touch the database.
+import { getDb, openDb } from "@/lib/db";
+
 export type LimitVerdict =
   | { ok: true; remaining: number }
   | { ok: false; retryAfterMs: number };
@@ -25,6 +28,55 @@ function sweep(now: number): void {
 /** Counts one hit for `key`; pure enough to test by passing `now`. */
 export function take(key: string, limit: number, windowMs: number, now = Date.now()): LimitVerdict {
   if (limit <= 0) return { ok: false, retryAfterMs: windowMs };
+  const shared = takeShared(key, limit, windowMs, now);
+  if (shared) return shared;
+  return takeLocal(key, limit, windowMs, now);
+}
+
+/**
+ * One atomic upsert per hit: concurrent instances cannot interleave a read and
+ * a write, so the count is exact under load without a lock. Any database
+ * trouble falls back to the process-local map instead of failing the route.
+ */
+function takeShared(key: string, limit: number, windowMs: number, now: number): LimitVerdict | null {
+  if (process.env.QUILLON_RATE_LIMIT_STORE === "memory") return null;
+  let db;
+  try {
+    db = getDb();
+  } catch {
+    return null;
+  }
+  try {
+    const resetAt = now + windowMs;
+    const row = db
+      .prepare(
+        `INSERT INTO rate_limits (key, count, reset_at) VALUES (?, 1, ?)
+         ON CONFLICT(key) DO UPDATE SET
+           count = CASE WHEN rate_limits.reset_at <= ? THEN 1 ELSE rate_limits.count + 1 END,
+           reset_at = CASE WHEN rate_limits.reset_at <= ? THEN excluded.reset_at ELSE rate_limits.reset_at END
+         RETURNING count, reset_at`,
+      )
+      .get(key, resetAt, now, now) as { count: number; reset_at: number } | undefined;
+    if (!row) return null;
+    // Expired rows are pruned on a fraction of hits, so the table stays small
+    // without a scheduled job and without a delete on every request.
+    if (Math.random() < 0.02) {
+      try {
+        db.prepare("DELETE FROM rate_limits WHERE reset_at <= ?").run(now);
+      } catch {
+        /* pruning is housekeeping */
+      }
+    }
+    if (row.count > limit) {
+      return { ok: false, retryAfterMs: Math.max(1, row.reset_at - now) };
+    }
+    return { ok: true, remaining: limit - row.count };
+  } catch {
+    return null;
+  }
+}
+
+function takeLocal(key: string, limit: number, windowMs: number, now: number): LimitVerdict {
   sweep(now);
   const bucket = buckets.get(key);
   if (!bucket || now >= bucket.resetAt) {
@@ -42,9 +94,16 @@ export function take(key: string, limit: number, windowMs: number, now = Date.no
   return { ok: true, remaining: limit - bucket.count };
 }
 
-/** Test hook: forget every bucket. */
+/** Test hook: forget every bucket, in memory and in the shared table. */
 export function resetRateLimits(): void {
   buckets.clear();
+  // Only clear the table when the database is already open: a check that must
+  // not touch storage should not create it here.
+  try {
+    openDb()?.prepare("DELETE FROM rate_limits").run();
+  } catch {
+    /* no shared table in this context */
+  }
 }
 
 /**

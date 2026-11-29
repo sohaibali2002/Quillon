@@ -116,6 +116,57 @@ function canonicalOrigins(req: Request): string[] {
   }
 }
 
+// Bodies are capped before a route allocates anything. A declared
+// Content-Length over the cap is refused outright; a bodied request without one
+// (a chunked stream, whose real size is unknown until it is read) is refused
+// too, unless the route opts in because it enforces its own limit while
+// streaming (the attachment upload does).
+export const DEFAULT_MAX_BODY_BYTES = 32 * 1024 * 1024;
+
+const BODIED_METHODS = new Set(["POST", "PUT", "PATCH"]);
+
+function tooLarge(maxBytes: number) {
+  return Response.json(
+    {
+      error: {
+        code: "payload_too_large",
+        message: `Request body is limited to ${Math.floor(maxBytes / (1024 * 1024))} MB.`,
+      },
+    },
+    { status: 413 },
+  );
+}
+
+export function requestSizeProblem(
+  req: Request,
+  maxBytes?: number,
+  allowChunked = false,
+): Response | null {
+  if (!BODIED_METHODS.has(req.method)) return null;
+  const cap = maxBytes && maxBytes > 0 ? maxBytes : DEFAULT_MAX_BODY_BYTES;
+  const declared = req.headers.get("content-length");
+  if (declared === null) {
+    if (allowChunked) return null;
+    // Transfer-Encoding: chunked, or a body with no length at all.
+    return Response.json(
+      {
+        error: {
+          code: "length_required",
+          message: "Send a Content-Length header with this request.",
+        },
+      },
+      { status: 411 },
+    );
+  }
+  if (!/^\d+$/.test(declared.trim())) {
+    return Response.json(
+      { error: { code: "bad_request", message: "Invalid Content-Length header." } },
+      { status: 400 },
+    );
+  }
+  return Number(declared) > cap ? tooLarge(cap) : null;
+}
+
 function csrfCheck(req: Request): Response | null {
   if (!UNSAFE_METHODS.has(req.method)) return null;
   const site = req.headers.get("sec-fetch-site");
@@ -140,8 +191,13 @@ function csrfCheck(req: Request): Response | null {
  */
 export async function guard(
   req: Request,
-  opts: { role?: Role } = {},
+  opts: { role?: Role; maxBytes?: number; allowChunked?: boolean } = {},
 ): Promise<Session | Response> {
+  // Size is checked here, before any route reads the body: a declared
+  // Content-Length over the cap is refused without allocating, and a chunked
+  // body without one is refused too (only the upload route accepts those).
+  const tooLarge = requestSizeProblem(req, opts.maxBytes, opts.allowChunked);
+  if (tooLarge) return tooLarge;
   if (!authEnforced()) {
     if (!openModeAllowed(req)) {
       // Fail closed: a locked production server with no IdP must reject rather

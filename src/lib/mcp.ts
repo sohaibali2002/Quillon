@@ -8,12 +8,14 @@ import type { ToolSet } from "ai";
 import { createHash, randomUUID } from "node:crypto";
 import { getDb } from "@/lib/db";
 import { encryptToken, decryptToken, connectorsSecret } from "@/lib/connectors";
+import { confineStdioServer } from "@/lib/mcp-isolation";
 import { tenantScope } from "@/lib/tenant-context";
 
 export type McpTransportType = "http" | "sse" | "stdio";
 
 export type McpServer = {
   id: string;
+  tenant: string;
   name: string;
   transport: McpTransportType;
   url: string | null;
@@ -21,6 +23,8 @@ export type McpServer = {
   args: string[];
   env: Record<string, string>;
   enabled: boolean;
+  /** Outbound network was explicitly approved for this stdio server. */
+  allowNetwork: boolean;
   createdAt: string;
 };
 
@@ -34,6 +38,8 @@ export type DiscoveredTool = {
 
 type McpServerRow = {
   id: string;
+  tenant_id: string;
+  allow_network: number;
   name: string;
   transport: string;
   url: string | null;
@@ -47,6 +53,7 @@ type McpServerRow = {
 function fromRow(r: McpServerRow): McpServer {
   return {
     id: r.id,
+    tenant: r.tenant_id,
     name: r.name,
     transport: r.transport as McpTransportType,
     url: r.url,
@@ -54,6 +61,7 @@ function fromRow(r: McpServerRow): McpServer {
     args: JSON.parse(r.args) as string[],
     env: openEnv(r.id, r.env),
     enabled: r.enabled === 1,
+    allowNetwork: Number(r.allow_network ?? 0) === 1,
     createdAt: r.created_at,
   };
 }
@@ -81,6 +89,7 @@ export async function addMcpServer(input: {
   command?: string;
   args?: string[];
   env?: Record<string, string>;
+  allowNetwork?: boolean;
 }, tenant?: string): Promise<McpServer> {
   const name = input.name.trim().slice(0, 80);
   if (!name) throw new Error("Server name is required.");
@@ -100,6 +109,7 @@ export async function addMcpServer(input: {
   }
   const server: McpServer = {
     id: randomUUID(),
+    tenant: tenantScope(),
     name,
     transport: input.transport,
     url: input.url?.trim() ?? null,
@@ -107,6 +117,7 @@ export async function addMcpServer(input: {
     args: input.args ?? [],
     env: input.env ?? {},
     enabled: true,
+    allowNetwork: input.allowNetwork === true,
     createdAt: new Date().toISOString(),
   };
   getDb()
@@ -302,6 +313,11 @@ function openEnv(serverId: string, stored: string): Record<string, string> {
               `MCP environment variable ${k} cannot be decrypted with the current key; re-save this server.`,
             );
           }
+          // Legacy plaintext row: seal it now and rewrite the server so a
+          // plaintext credential does not survive one more read.
+          const sealedValue = encryptToken(secret, v, `${serverId}:env:${k}`);
+          parsed[k] = sealedValue;
+          getDb().prepare("UPDATE mcp_servers SET env = ? WHERE id = ?").run(JSON.stringify(parsed), serverId);
           return [k, v];
         }
       }
@@ -368,21 +384,31 @@ const toolCache = new Map<
   { fingerprint: string; at: number; tools: Record<string, { description?: string; inputSchema?: unknown }> }
 >();
 
-function transportFor(server: McpServer) {
-  return server.transport === "stdio"
-    ? new StdioMCPTransport({
-        command: server.command!,
-        args: server.args,
-        env: server.env,
-      })
-    : {
-        type: server.transport,
-        url: server.url!,
-        // Redirects are followed by the guard, which revalidates every hop
-        // instead of letting the transport chase a 30x into the internal network.
-        fetch: (input: RequestInfo | URL, init?: RequestInit) =>
-          guardedFetch(input, { ...init, policy: { allowPrivate: localMcpAllowed() } }),
-      };
+async function transportFor(server: McpServer) {
+  if (server.transport !== "stdio") {
+    return {
+      type: server.transport,
+      url: server.url!,
+      // Redirects are followed by the guard, which revalidates every hop
+      // instead of letting the transport chase a 30x into the internal network.
+      fetch: (input: RequestInfo | URL, init?: RequestInit) =>
+        guardedFetch(input, { ...init, policy: { allowPrivate: localMcpAllowed() } }),
+    };
+  }
+  // A stdio server is a foreign program: it is spawned inside the OS jail with
+  // a minimal environment, not with the platform's own secrets and filesystem.
+  const plan = await confineStdioServer({
+    id: server.id,
+    command: server.command!,
+    args: server.args,
+    env: server.env,
+    allow_network: server.allowNetwork,
+  });
+  return new StdioMCPTransport({
+    command: plan.command,
+    args: plan.args,
+    env: plan.env,
+  });
 }
 
 async function acquireClient(server: McpServer): Promise<McpClient> {
@@ -395,10 +421,27 @@ async function acquireClient(server: McpServer): Promise<McpClient> {
     // repointed afterwards, and this is the check the socket will follow.
     await assertPublicDestination(server.url, { allowPrivate: localMcpAllowed() });
   }
-  const client = await withTimeout(
-    createMCPClient({ transport: transportFor(server), clientName: "quillon-workbench" }),
-    `connect to "${server.name}"`,
-  );
+  const transport = await transportFor(server);
+  const teardown = () => {
+    // A timed-out connect must not leave the stdio child (or a half-open SSE
+    // stream) behind: close the transport on every failure path.
+    try {
+      void (transport as { close?: () => Promise<void> }).close?.().catch(() => {});
+    } catch {
+      /* teardown is best-effort; the timeout is what surfaces */
+    }
+  };
+  let client: McpClient;
+  try {
+    client = await withTimeout(
+      createMCPClient({ transport, clientName: "quillon-workbench" }),
+      `connect to "${server.name}"`,
+      teardown,
+    );
+  } catch (error) {
+    teardown();
+    throw error;
+  }
   clientPool.set(server.id, { fingerprint, client });
   return client;
 }
@@ -425,15 +468,14 @@ function isConnectionError(error: unknown): boolean {
 async function withServerClient<T>(server: McpServer, fn: (client: McpClient) => Promise<T>): Promise<T> {
   let started = false;
   const guarded = (client: McpClient) => {
-    const wrapped = fn(client);
-    // Mark as started on the next tick so connection-establishment failures
-    // (rejected before any I/O on the tool call) can still retry once.
-    void wrapped.then(
-      () => {},
-      () => {},
-    );
-    started = true;
-    return wrapped;
+    // A retry is only unsafe once the call is actually on the wire. Flip this
+    // on the next tick, so a pooled connection the server has already dropped
+    // (rejected immediately with "closed client") still gets its one reconnect,
+    // while a failure that arrives later never replays a write.
+    queueMicrotask(() => {
+      started = true;
+    });
+    return fn(client);
   };
   try {
     return await guarded(await acquireClient(server));
@@ -488,12 +530,12 @@ export function verifyToolPin(
   descriptors: Record<string, { description?: string; inputSchema?: unknown }>,
 ): void {
   const hash = toolPinHash(descriptors);
-  const row = getDb().prepare("SELECT tool_pin FROM mcp_servers WHERE id = ?").get(server.id) as
-    | { tool_pin: string | null }
-    | undefined;
+  const row = getDb()
+    .prepare("SELECT tool_pin FROM mcp_servers WHERE id = ? AND tenant_id = ?")
+    .get(server.id, server.tenant) as { tool_pin: string | null } | undefined;
   if (!row) return;
   if (!row.tool_pin) {
-    getDb().prepare("UPDATE mcp_servers SET tool_pin = ? WHERE id = ?").run(hash, server.id);
+    getDb().prepare("UPDATE mcp_servers SET tool_pin = ? WHERE id = ? AND tenant_id = ?").run(hash, server.id, server.tenant);
     return;
   }
   if (row.tool_pin !== hash) {

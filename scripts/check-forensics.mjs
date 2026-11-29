@@ -391,10 +391,61 @@ check("corpus ingestion only reaches the official allowlisted hosts", () => {
   assert.deepEqual(corpus.SOURCE_ALLOWLIST, ["gao.gov", "www.gao.gov", "uscfc.uscourts.gov", "www.uscfc.uscourts.gov"]);
 });
 
+// Regression (B1): the scheme is stored best-to-worst, and the old ratingFor()
+// read the first entry as the worst rating — so a deficiency under an
+// adjectival scheme earned "Outstanding" and an LPTA deficiency "Acceptable".
+check("a deficiency never earns a best-tier rating under any RFP scheme", () => {
+  const deficiency = [{ class: "deficiency" }, { class: "strength" }];
+  const cases = [
+    { scheme: ["outstanding", "good", "acceptable", "marginal", "unacceptable"], worst: "unacceptable", significant: "marginal", weak: "good" },
+    { scheme: ["acceptable", "unacceptable"], worst: "unacceptable", significant: "unacceptable", weak: "acceptable" },
+    { scheme: ["pass", "fail"], worst: "fail", significant: "fail", weak: "pass" },
+    { scheme: ["blue", "purple", "green", "yellow", "red"], worst: "red", significant: "yellow", weak: "green" },
+  ];
+  for (const c of cases) {
+    assert.equal(twin.ratingFor(deficiency, c.scheme).rating, c.worst, `${c.scheme.join("/")} deficiency`);
+    assert.equal(twin.ratingFor([{ class: "significant weakness" }], c.scheme).rating, c.significant, `${c.scheme.join("/")} significant weakness`);
+    assert.equal(twin.ratingFor([{ class: "weakness" }], c.scheme).rating, c.weak, `${c.scheme.join("/")} weakness`);
+    assert.equal(twin.ratingFor([{ class: "strength" }], c.scheme).rating, c.scheme[0], `${c.scheme.join("/")} strengths only`);
+  }
+  // An unrecognised scheme is read positionally, but severity still moves the
+  // rating away from the best entry.
+  const custom = ["excellent", "satisfactory", "poor"];
+  assert.equal(twin.ratingFor([{ class: "strength" }], custom).rating, "excellent");
+  assert.equal(twin.ratingFor([{ class: "deficiency" }], custom).rating, "poor");
+  assert.notEqual(twin.ratingFor([{ class: "deficiency" }], ["a", "b", "c", "d"]).rating, "a");
+});
+
+// Regression (B2): the regex accepted 2026-02-31, which Date normalises to
+// 3 March, silently moving a legal deadline.
+check("impossible calendar dates are refused, never normalised", () => {
+  assert.throws(() => clock.computeProtestClock({ noticeDate: "2026-02-31", now: "2026-01-01" }), /not a real calendar date/);
+  assert.throws(() => clock.computeProtestClock({ noticeDate: "2026-13-01", now: "2026-01-01" }), /not a real calendar date/);
+  assert.throws(() => clock.computeProtestClock({ noticeDate: "2025-02-29", now: "2026-01-01" }), /not a real calendar date/);
+  assert.ok(clock.computeProtestClock({ noticeDate: "2024-02-29", now: "2024-03-01" }).deadlines.length > 0);
+  // A bad reference date or a bad optional anchor is an error, not a silent
+  // substitution of today or of "not applicable".
+  assert.throws(() => clock.computeProtestClock({ noticeDate: "2026-01-05", now: "2026-02-30" }), /not a real calendar date/);
+  assert.throws(
+    () => clock.computeProtestClock({ noticeDate: "2026-01-05", now: "2026-01-06", debriefDate: "2026-04-31" }),
+    /not a real calendar date/,
+  );
+});
+
+// Regression (B3): BM25 scored zero for a query with no shared tokens, yet the
+// metadata filter still returned every record as "precedent".
+check("corpus search never returns zero-relevance records as precedent", () => {
+  assert.deepEqual(corpus.searchCorpus("the and of for", {}, [parsed]), []);
+  assert.deepEqual(corpus.searchCorpus("", { ground: "unstated_criteria" }, [parsed]), []);
+  const unrelated = corpus.searchCorpus("quantum submarine propeller", { ground: "unstated_criteria" }, [parsed]);
+  assert.equal(unrelated.length, 0);
+});
+
 // --- Persistence and tenant isolation --------------------------------------
 const sandbox = mkdtempSync(join(tmpdir(), "quillon-forensics-"));
 process.env.DATABASE_PATH = join(sandbox, "forensics.db");
 const store = await import("@/lib/forensics/store");
+const dbmod = await import("@/lib/db");
 
 check("a stored document is readable by its tenant and invisible to another", () => {
   const saved = store.saveDocument({
@@ -473,6 +524,110 @@ check("a disposition lands on the newest run, or the named one, and nowhere else
     { disposition: "wrong", count: 1 },
   ]);
   assert.throws(() => store.setFindingDisposition("tenant-c", findingId, "wrong"), (err) => err.code === "not_found");
+});
+
+// Regression (S3): proposal, RFP and debrief text used to sit in SQLite in
+// plaintext. It is sealed now, and the blob is bound to its tenant and row.
+check("document text is sealed at rest and only its own tenant can open it", () => {
+  const saved = store.saveDocument({
+    tenant: "tenant-a",
+    actor: "alice",
+    pursuitId: "p1",
+    submission: { kind: "proposal", filename: "sealed.pdf", text: PROPOSAL, attestation: baseAttestation },
+  });
+  const db = dbmod.getDb();
+  const row = db.prepare("SELECT text, text_sealed, key_id FROM forensics_documents WHERE id = ?").get(saved.document.id);
+  assert.equal(row.text, "", "plaintext column must be empty");
+  assert.match(row.text_sealed, /^f1\.[0-9a-f]+\.[^.]+\.[^.]+\.[^.]+$/);
+  assert.ok(!row.text_sealed.includes("encryption at rest uses aes"), "ciphertext must not carry the text");
+  assert.equal(store.getDocument("tenant-a", saved.document.id).text, PROPOSAL);
+
+  // Moving the ciphertext into another document must fail authentication.
+  const other = store.saveDocument({
+    tenant: "tenant-a",
+    actor: "alice",
+    submission: { kind: "rfp", filename: "other.pdf", text: RFP_TEXT, attestation: baseAttestation },
+  });
+  db.prepare("UPDATE forensics_documents SET text_sealed = ? WHERE id = ?").run(row.text_sealed, other.document.id);
+  assert.throws(() => store.getDocument("tenant-a", other.document.id), (err) => err.code === "not_found" || /unable to authenticate/i.test(err.message));
+});
+
+// Regression (S8): the declaration is bound to the authenticated identity, not
+// to the name the request body supplied.
+check("attestation is recorded against the authenticated actor, with the claim kept apart", () => {
+  const saved = store.saveDocument({
+    tenant: "tenant-a",
+    actor: "alice@example.com",
+    submission: {
+      kind: "proposal",
+      filename: "claim.pdf",
+      text: PROPOSAL,
+      attestation: { ...baseAttestation, attestedBy: "Someone Else" },
+    },
+  });
+  assert.equal(saved.document.attested_by, "alice@example.com");
+  assert.equal(saved.document.attestation.attestedBy, "alice@example.com");
+  const row = dbmod.getDb().prepare("SELECT attestation_claim_json FROM forensics_documents WHERE id = ?").get(saved.document.id);
+  assert.equal(JSON.parse(row.attestation_claim_json).claimedBy, "Someone Else");
+});
+
+// Regression (S9): tenant isolation is not pursuit isolation. A colleague in
+// the same tenant must not read a pursuit-restricted proposal.
+check("a pursuit-scoped document is readable only by its named subjects", () => {
+  const saved = store.saveDocument({
+    tenant: "tenant-a",
+    actor: "alice",
+    pursuitId: "p2",
+    accessScope: "pursuit",
+    subjects: ["bob"],
+    submission: { kind: "proposal", filename: "restricted.pdf", text: PROPOSAL, attestation: baseAttestation },
+  });
+  const id = saved.document.id;
+  assert.equal(store.getDocument("tenant-a", id, { actor: "alice" }).document.filename, "restricted.pdf");
+  assert.equal(store.getDocument("tenant-a", id, { actor: "bob" }).document.filename, "restricted.pdf");
+  assert.throws(() => store.getDocument("tenant-a", id, { actor: "carol" }), (err) => err.code === "not_found");
+  // No caller context at all fails closed on a restricted document.
+  assert.throws(() => store.getDocument("tenant-a", id), (err) => err.code === "not_found");
+  assert.equal(store.getDocument("tenant-a", id, { actor: "carol", admin: true }).document.filename, "restricted.pdf");
+  assert.equal(store.listDocuments("tenant-a", "p2", { actor: "carol" }).length, 0);
+  assert.equal(store.listDocuments("tenant-a", "p2", { actor: "bob" }).length, 1);
+  store.setDocumentScope("tenant-a", id, "admin", "tenant", []);
+  assert.equal(store.getDocument("tenant-a", id, { actor: "carol" }).document.filename, "restricted.pdf");
+});
+
+check("document reads, scope changes and erasure are written to an access log", () => {
+  const saved = store.saveDocument({
+    tenant: "tenant-a",
+    actor: "alice",
+    submission: { kind: "debrief", filename: "log.pdf", text: PROPOSAL, attestation: baseAttestation },
+  });
+  store.getDocument("tenant-a", saved.document.id, { actor: "alice" });
+  const entries = store.documentAccessLog("tenant-a", saved.document.id);
+  assert.ok(entries.some((e) => e.action === "upload" && e.actor === "alice"));
+  assert.ok(entries.some((e) => e.action === "read" && e.actor === "alice"));
+  assert.equal(store.documentAccessLog("tenant-b", saved.document.id).length, 0);
+
+  store.deleteDocument("tenant-a", saved.document.id, "alice");
+  assert.throws(() => store.getDocument("tenant-a", saved.document.id), (err) => err.code === "not_found");
+  assert.ok(store.documentAccessLog("tenant-a", saved.document.id).some((e) => e.action === "delete"));
+});
+
+check("retention strips the text of an aged document and keeps its audit metadata", () => {
+  const saved = store.saveDocument({
+    tenant: "tenant-a",
+    actor: "alice",
+    submission: { kind: "proposal", filename: "old.pdf", text: PROPOSAL, attestation: baseAttestation },
+  });
+  dbmod
+    .getDb()
+    .prepare("UPDATE forensics_documents SET created_at = ? WHERE id = ?")
+    .run("2020-01-01T00:00:00.000Z", saved.document.id);
+  const result = store.purgeExpiredDocuments("tenant-a");
+  assert.ok(result.purged >= 1);
+  const after = store.getDocument("tenant-a", saved.document.id);
+  assert.equal(after.text, "");
+  assert.equal(after.document.filename, "old.pdf");
+  assert.ok(after.document.text_purged_at);
 });
 
 try {
