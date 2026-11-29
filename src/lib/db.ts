@@ -687,4 +687,243 @@ const MIGRATIONS = [
       CREATE INDEX IF NOT EXISTS rate_limits_reset ON rate_limits (reset_at);
     `,
   },
+  {
+    id: 26,
+    name: "nexus-core",
+    sql: `
+      -- Versioned four-layer ontology (all layers; tenant overlays carry the
+      -- tenant id, system layers use 'system').
+      CREATE TABLE IF NOT EXISTS nexus_ontology (
+        id TEXT NOT NULL,
+        tenant_id TEXT NOT NULL DEFAULT 'system',
+        layer INTEGER NOT NULL,
+        version INTEGER NOT NULL,
+        label TEXT NOT NULL,
+        extends TEXT,
+        fields TEXT NOT NULL,
+        identity_fields TEXT NOT NULL,
+        authoritative_fields TEXT NOT NULL DEFAULT '{}',
+        created_by TEXT NOT NULL,
+        effective_at TEXT NOT NULL,
+        retired_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS nexus_ontology_id ON nexus_ontology (id, effective_at);
+
+      -- Registered connector packages (published does not imply trusted).
+      CREATE TABLE IF NOT EXISTS nexus_connectors (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        version TEXT NOT NULL,
+        label TEXT NOT NULL,
+        protocol TEXT NOT NULL,
+        certification TEXT NOT NULL,
+        generated INTEGER NOT NULL DEFAULT 0,
+        owns TEXT NOT NULL DEFAULT '[]',
+        registered_at TEXT NOT NULL
+      );
+
+      -- Semantic compiler: raw vendor field -> ontology field mappings with
+      -- confidence and review state. Accepted only; a rejected mapping is
+      -- never stored so the suggestion can be re-derived later.
+      CREATE TABLE IF NOT EXISTS nexus_mappings (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        connector_id TEXT NOT NULL,
+        source_type TEXT NOT NULL,
+        source_field TEXT NOT NULL,
+        ontology_type TEXT NOT NULL,
+        ontology_field TEXT NOT NULL,
+        confidence REAL NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('automatic','requires_review','approved','rejected')),
+        reason TEXT,
+        created_at TEXT NOT NULL,
+        reviewed_by TEXT,
+        reviewed_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS nexus_mappings_lookup
+        ON nexus_mappings (tenant_id, connector_id, ontology_type, status);
+
+      -- Entity resolution clusters and their member source records.
+      CREATE TABLE IF NOT EXISTS nexus_clusters (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        ontology_type TEXT NOT NULL,
+        resolution TEXT NOT NULL DEFAULT 'probabilistic',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS nexus_clusters_type ON nexus_clusters (tenant_id, ontology_type);
+      CREATE TABLE IF NOT EXISTS nexus_cluster_members (
+        cluster_id TEXT NOT NULL,
+        tenant_id TEXT NOT NULL,
+        connector_id TEXT NOT NULL,
+        source_type TEXT NOT NULL,
+        source_id TEXT NOT NULL,
+        identity_key TEXT,
+        matched_on TEXT NOT NULL,
+        confidence REAL NOT NULL,
+        merged_by TEXT,
+        merged_at TEXT,
+        PRIMARY KEY (cluster_id, connector_id, source_type, source_id)
+      );
+      CREATE INDEX IF NOT EXISTS nexus_members_identity ON nexus_cluster_members (tenant_id, identity_key);
+      CREATE INDEX IF NOT EXISTS nexus_members_lookup ON nexus_cluster_members (tenant_id, connector_id, source_type, source_id);
+
+      -- Temporal knowledge graph: every fact version, bitemporal.
+      CREATE TABLE IF NOT EXISTS nexus_facts (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        cluster_id TEXT NOT NULL,
+        ontology_type TEXT NOT NULL,
+        field TEXT NOT NULL,
+        value TEXT NOT NULL,
+        ownership TEXT NOT NULL CHECK (ownership IN ('authoritative','replicated','derived','unverified_claim','conflicting')),
+        authority_system TEXT NOT NULL,
+        classification TEXT NOT NULL,
+        valid_from TEXT NOT NULL,
+        valid_to TEXT,
+        transaction_at TEXT NOT NULL,
+        source_connector TEXT NOT NULL,
+        source_ref TEXT,
+        confidence REAL NOT NULL DEFAULT 1,
+        superseded_by TEXT
+      );
+      CREATE INDEX IF NOT EXISTS nexus_facts_cluster ON nexus_facts (tenant_id, cluster_id, field, transaction_at);
+      CREATE INDEX IF NOT EXISTS nexus_facts_valid ON nexus_facts (tenant_id, cluster_id, valid_from);
+
+      -- Normalized event log (state fabric ingestion, exactly-once by key).
+      CREATE TABLE IF NOT EXISTS nexus_events (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        connector_id TEXT NOT NULL,
+        source_event_id TEXT NOT NULL,
+        normalized_event TEXT NOT NULL,
+        cluster_id TEXT,
+        occurred_at TEXT NOT NULL,
+        ingested_at TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        duplicate_of TEXT
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS nexus_events_source
+        ON nexus_events (tenant_id, connector_id, source_event_id);
+
+      -- Reconciliation: drift detection and repair tracking.
+      CREATE TABLE IF NOT EXISTS nexus_reconciliation (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        cluster_id TEXT NOT NULL,
+        field TEXT NOT NULL,
+        authoritative_value TEXT NOT NULL,
+        drifted_value TEXT NOT NULL,
+        drift_system TEXT NOT NULL,
+        detected_at TEXT NOT NULL,
+        repaired_at TEXT,
+        repair_tx_id TEXT
+      );
+      CREATE INDEX IF NOT EXISTS nexus_recon_open ON nexus_reconciliation (tenant_id, repaired_at);
+
+      -- Authority: attenuated capability grants.
+      CREATE TABLE IF NOT EXISTS nexus_grants (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        actor_id TEXT NOT NULL,
+        permission TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        classification_ceiling TEXT NOT NULL,
+        executions_used INTEGER NOT NULL DEFAULT 0,
+        plan_hash TEXT,
+        created_by TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        revoked_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS nexus_grants_subject ON nexus_grants (tenant_id, subject, revoked_at);
+
+      -- Transaction engine: governed multi-system executions.
+      CREATE TABLE IF NOT EXISTS nexus_transactions (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        template_id TEXT,
+        capability TEXT NOT NULL,
+        connector_id TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('preparing','checking','executing','verifying','committed','compensating','compensated','failed','needs_review')),
+        input TEXT NOT NULL,
+        output TEXT,
+        grant_id TEXT NOT NULL,
+        verification_level INTEGER NOT NULL DEFAULT 0,
+        evidence TEXT,
+        trace_id TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS nexus_tx_status ON nexus_transactions (tenant_id, status, created_at);
+
+      -- Per-transaction step ledger (saga log for compensation decisions).
+      CREATE TABLE IF NOT EXISTS nexus_transaction_steps (
+        tx_id TEXT NOT NULL,
+        tenant_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        capability TEXT NOT NULL,
+        connector_id TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('pending','succeeded','failed','compensated','compensation_failed','skipped')),
+        input TEXT NOT NULL,
+        output TEXT,
+        compensation_output TEXT,
+        verification_level INTEGER NOT NULL DEFAULT 0,
+        error TEXT,
+        at TEXT NOT NULL,
+        PRIMARY KEY (tx_id, seq)
+      );
+
+      -- Evidence packages: what was claimed, verified, witnessed.
+      CREATE TABLE IF NOT EXISTS nexus_evidence (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        tx_id TEXT NOT NULL,
+        claim TEXT NOT NULL,
+        verification_level INTEGER NOT NULL,
+        readback TEXT,
+        witnessed_at TEXT NOT NULL,
+        source_connector TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS nexus_evidence_tx ON nexus_evidence (tenant_id, tx_id);
+
+      -- Credential broker registry: named credential references, never values.
+      CREATE TABLE IF NOT EXISTS nexus_credentials (
+        connector_id TEXT NOT NULL,
+        tenant_id TEXT NOT NULL,
+        credential_ref TEXT NOT NULL,
+        scopes TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL,
+        rotated_at TEXT,
+        PRIMARY KEY (connector_id, tenant_id)
+      );
+
+      -- Process templates: declarative cross-system business processes.
+      CREATE TABLE IF NOT EXISTS nexus_templates (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        steps TEXT NOT NULL,
+        invariants TEXT NOT NULL DEFAULT '[]',
+        requires_human_approval TEXT NOT NULL DEFAULT '[]',
+        created_by TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      -- Audit trail for every governed Nexus decision and execution.
+      CREATE TABLE IF NOT EXISTS nexus_audit (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        tenant_id TEXT NOT NULL,
+        actor_id TEXT NOT NULL,
+        action TEXT NOT NULL,
+        subject TEXT,
+        detail TEXT NOT NULL DEFAULT '{}',
+        trace_id TEXT,
+        at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS nexus_audit_at ON nexus_audit (tenant_id, at);
+    `,
+  },
 ];

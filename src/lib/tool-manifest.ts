@@ -398,4 +398,14 @@ export const TOOL_CLASSES: Readonly<Record<string, ToolClass>> = {
   "fw_export_counsel_package": "write",
   "fw_draft_debrief_request": "write",
   "fw_ingest_decision": "admin",
+  // nexus
+  "nx_connectors": "read",
+  "nx_negotiate": "read",
+  "nx_cluster_facts": "read",
+  "nx_mappings": "read",
+  "nx_drift": "read",
+  "nx_transactions": "read",
+  "nx_process_plan": "read",
+  "nx_events": "read",
+  "nx_execute": "write",
 };

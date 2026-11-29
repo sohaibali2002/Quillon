@@ -15,6 +15,7 @@ import { buildOpenRouterTools } from "@/lib/openrouter";
 import { createMemoryTools, type MemoryIdentity } from "@/lib/memory";
 import { mcpToolset } from "@/lib/mcp";
 import { buildForensicsTools } from "@/lib/forensics/tools";
+import { buildNexusTools } from "@/lib/nexus/tools";
 import { enforceToolAuthority } from "@/lib/tool-authority";
 import type { Role } from "@/lib/rbac";
 
@@ -28,6 +29,7 @@ export type ToolSource =
   | "openrouter"
   | "memory"
   | "forensics"
+  | "nexus"
   | "mcp";
 
 export interface ToolCatalogEntry {
@@ -92,6 +94,7 @@ export async function unifiedToolset(
     ["openrouter", buildOpenRouterTools()],
     ["memory", createMemoryTools(identity, conversationId)],
     ["forensics", buildForensicsTools(tenant, identity.owner ?? "system")],
+    ["nexus", buildNexusTools(tenant, identity.owner ?? "system", () => null)],
     ["mcp", mcp.tools],
   ];
   const tools: ToolSet = {};

@@ -34,6 +34,14 @@ write in a plain app, with an inspectable surface for every capability.
   cited proposal quote is checked verbatim; fabricated quotes are discarded and
   logged, and documents need a Procurement Integrity Act attestation before
   they are stored.
+- **Quillon Nexus** — a federated business object layer: every system's objects
+  become one governed ontology, one authoritative fact graph and one
+  transactional commit path. Versioned four-layer ontology with a review gate
+  on breaking changes, glossary-driven schema compilation, human-confirmed
+  entity resolution, bitemporal facts where the owning system always wins,
+  sagas with compensation and evidence, and an authority model where an agent
+  can never exceed the grant it was issued. See
+  [docs/nexus.md](docs/nexus.md) and the 9 `nx_*` tools.
 - **Local LLMs** — native `ollama/*` and `local/*` model ids via the
   OpenAI-compatible protocol: Ollama, LM Studio, vLLM, llama.cpp.
 - **Enterprise** — Entra ID / any-OIDC SSO, 41 connectors with AES-256-GCM
@@ -237,6 +245,7 @@ assertions, + contract pin of all 93 operations against the official spec).
 npx tsc --noEmit           # type check
 npm run build              # production build
 npm run check:security     # trust-boundary suite (redaction, SSRF, tool authority, audit checkpoints)
+npm run check:nexus        # Nexus: ontology, compiler, resolution, facts, sagas, authority
 npm run check:audit        # dependency gate: fails on an unallowlisted high/critical advisory
 node tests/smoke.mjs       # route + UI smoke tests (no key needed)
 ```

@@ -28,6 +28,8 @@ services:
     read_only: true
     tmpfs:
       - /tmp
+      # Next writes ISR and fetch cache here; the rootfs stays read-only.
+      - /app/.next/cache
     volumes:
       - app-data:/data
     security_opt:
@@ -36,8 +38,16 @@ services:
       - ALL
     mem_limit: 2g
     cpus: 2
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/api/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 40s
+      retries: 3
     depends_on:
-      - redis
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
 
   redis:
     image: redis:8-alpine
@@ -53,6 +63,12 @@ services:
     cap_drop:
       - ALL
     mem_limit: 512m
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" --no-auth-warning ping | grep -q PONG"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
 
 networks:
   default:

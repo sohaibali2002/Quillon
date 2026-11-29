@@ -20,6 +20,7 @@ import { CP_TOOLS } from "@/lib/costpoint";
 import { OR_TOOLS } from "@/lib/openrouter";
 import { ENTERPRISE_RECIPES } from "@/lib/enterprise-platforms";
 import { FW_TOOL_CLASSES } from "@/lib/forensics/classes";
+import { NX_TOOL_CLASSES } from "@/lib/nexus/classes";
 
 // Classes that the name rules below cannot infer.
 const OVERRIDES = {
@@ -67,6 +68,7 @@ const groups = {
     r.actions.map((a) => [`ent_${r.id}_${a.id}`, classForMethod(a.method)]),
   ),
   forensics: Object.entries(FW_TOOL_CLASSES),
+  nexus: Object.entries(NX_TOOL_CLASSES),
 };
 
 // Governance surface: identity, tenancy, billing and credential management stay

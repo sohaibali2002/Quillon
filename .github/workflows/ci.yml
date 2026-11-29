@@ -42,4 +42,38 @@ jobs:
       - run: npm run check:openrouter
       - run: npm run check:orchestration
       - run: npm run check:forensics
+      - run: npm run check:nexus
       - run: npm run check:security
+
+  # The image the release would ship: built from the same Dockerfile and run,
+  # so a broken runtime layer (missing public assets, root-owned data dir,
+  # healthcheck drift) fails here rather than at deploy time. Nothing is
+  # pushed; there is no registry credential in this workflow.
+  container:
+    runs-on: ubuntu-latest
+    needs: verify
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Build the production image
+        run: docker build -t quillon:ci .
+      - name: Run it and require a healthy, non-root process
+        run: |
+          set -euo pipefail
+          docker run -d --name quillon-ci -p 3000:3000 \
+            -e QUILLON_ALLOW_DEV_SECRET=1 -e DATABASE_PATH=/data/quillon.db \
+            quillon:ci
+          for i in $(seq 1 40); do
+            if curl -sf http://127.0.0.1:3000/api/health >/dev/null; then break; fi
+            sleep 2
+          done
+          curl -sf http://127.0.0.1:3000/api/health
+          test "$(docker exec quillon-ci id -u)" != "0"
+          docker inspect --format '{{.State.Health.Status}}' quillon-ci
+      - name: Container logs on failure
+        if: always()
+        run: docker logs --tail 120 quillon-ci || true
+      - name: Remove the container
+        if: always()
+        run: docker rm -f quillon-ci || true
