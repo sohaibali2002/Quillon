@@ -1,7 +1,7 @@
 # Quillon
 
 **The open-source enterprise AI platform.** Streaming chat, a brand hub and
-document studio, unattended work for every industry, 41 enterprise connectors,
+document studio, unattended work with six industry packages, 41 enterprise connectors,
 SSO, and native local-LLM support — one self-hosted deploy, Apache-2.0.
 
 Quillon is a workbench around the [AI SDK](https://ai-sdk.dev), not a
@@ -112,7 +112,7 @@ write in a plain app, with an inspectable surface for every capability.
   The egress allowlist chooses which hosts may be reached; it does not switch
   off address checks — an allowlisted name that resolves privately is refused
   unless the operator names it in `QUILLON_EGRESS_PRIVATE_HOSTS`.
-- **Tool authority** — `src/lib/tool-manifest.ts` gives every one of the 364
+- **Tool authority** — `src/lib/tool-manifest.ts` gives every one of the 387
   tools an explicit class (read / write / destructive / admin) and
   `src/lib/tool-authority.ts` filters the toolset by role before it reaches the
   model. Nothing is classified by name: a tool that is not in the manifest is
@@ -185,7 +185,7 @@ plus `ollama/*` and `local/*` for self-hosted models.
 ### OpenRouter deep integration
 
 `src/lib/openrouter.ts` wires the full official OpenRouter API surface
-(`openrouter.openapi.yaml`, trimmed from the published spec) as 37 `or_*`
+(`openrouter.openapi.yaml`, trimmed from the published spec) as 91 `or_*`
 tools in the unified registry whenever `OPENROUTER_API_KEY` is set:
 
 - **Inference** — chat completions with model fallbacks, provider routing

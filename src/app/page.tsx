@@ -77,7 +77,7 @@ const primitives = [
 
 const streamRows = [
   { t: "0.00s", state: "run", tag: "streaming", k: 'tool-input-start · runCode { language: "py" }' },
-  { t: "0.38s", state: "run", tag: "input", k: "tool-input-available · runCode { code: \"print(sum(range(1,11)))\" }" },
+  { t: "0.38s", state: "run", tag: "input", k: "tool-input-available · runCode" },
   { t: "0.91s", state: "ok", tag: "output", k: "tool-output-available · runCode → 55" },
   { t: "1.12s", state: "", tag: "text", k: "text-delta · The sum of 1 to 10 is 55" },
 ];
@@ -114,8 +114,9 @@ export default function Home() {
                   a brand hub and document studio that clone your existing templates,
                   unattended jobs for GovWin capture, auto-RFP, FP&amp;A and investment
                   research, 41 enterprise connectors, Entra ID single sign-on and
-                  native local-LLM support. Self-hosted, Apache-2.0, your data never
-                  leaves it.
+                  native local-LLM support. Self-hosted under Apache-2.0: runs on a
+                  local model stay on your hardware, and data leaves only in the calls
+                  you send to a hosted provider or a connected service.
                 </p>
                 <div className="hero-actions">
                   <Link className="btn" href="/workspace">
@@ -167,7 +168,7 @@ export default function Home() {
           <div className="wrap" style={{ padding: 0 }}>
             <div className="band-inner">
               <div className="band-cell">
-                <b>11</b>
+                <b>13</b>
                 <span>provider integrations</span>
               </div>
               <div className="band-cell">
@@ -175,7 +176,7 @@ export default function Home() {
                 <span>industry packages</span>
               </div>
               <div className="band-cell">
-                <b>13</b>
+                <b>34</b>
                 <span>API routes</span>
               </div>
               <div className="band-cell">
@@ -373,7 +374,7 @@ export default function Home() {
             <h2>Open a desk and watch it stream.</h2>
             <p>
               Point it at a provider key (AI Gateway, OpenRouter, OpenAI, Anthropic,
-              Groq, Cerebras or a local Ollama) and every surface streams live tokens.
+              Groq, Mistral or a local Ollama) and the workspace streams live tokens.
             </p>
             <Link className="btn" href="/workspace">
               Open the workbench <Arrow />

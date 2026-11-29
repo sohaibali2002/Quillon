@@ -28,7 +28,7 @@ const mono = localFont({
 export const metadata: Metadata = {
   title: "Quillon — the enterprise AI platform",
   description:
-    "Quillon is a self-hosted, Apache-2.0 enterprise AI platform on the Vercel AI SDK: streaming chat with Office file generation, agent tool loops, multi-agent workflows, structured output, a multi-language sandbox, embeddings, memory, skills, MCP, seven enterprise connectors and Entra ID SSO.",
+    "Quillon is a self-hosted, Apache-2.0 enterprise AI platform on the Vercel AI SDK: streaming chat with Office file generation, agent tool loops, multi-agent workflows, structured output, a multi-language sandbox, embeddings, memory, skills, MCP, 41 enterprise connectors and Entra ID SSO.",
   openGraph: {
     title: "Quillon — the enterprise AI platform",
     description:
