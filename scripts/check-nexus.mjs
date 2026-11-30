@@ -52,6 +52,7 @@ const {
   GrantDeniedError,
   attenuateGrant,
   compileMapping,
+  configureEngine,
   createBackend,
   createGrant,
   detectDrift,
@@ -69,17 +70,22 @@ const {
   listOntologyTypes,
   markRepaired,
   mergeClusters,
+  mintCallToken,
+  mintHumanApproval,
   negotiate,
   planProcess,
   readFactAt,
   registerReferenceFleet,
   resolveEntity,
+  reverseTransaction,
   revokeGrant,
   runProcess,
   saveOntologyType,
   saveTemplate,
   unmergeMember,
   validateAgainstContract,
+  verifyCallToken,
+  verifyHumanApproval,
 } = nx;
 
 const failures = [];
@@ -107,6 +113,13 @@ function grantFor(tenant, subject, permission, scope, actor = "human-1") {
   return createGrant({ tenantId: tenant, subject, actorId: actor, permission, scope, createdBy: "human-1" });
 }
 
+// Human approvals are signed, expiring, single-use tokens bound to the exact
+// operation (tenant, capability, grant and input). The suite mints real ones
+// through the broker instead of passing a string the engine must refuse.
+function approve(tenantId, capability, grantId, input, extra = {}) {
+  return mintHumanApproval({ tenantId, capability, grantId, input, approverId: "approver-1", ...extra }).token;
+}
+
 function execCtx(tenant, connectorId, capability, grant) {
   return {
     tenantId: tenant, actorId: "human-1", connectorId, capability,
@@ -119,6 +132,7 @@ function execCtx(tenant, connectorId, capability, grant) {
 await runWithTenant("nexus-test", async () => {
   const tenant = "nexus-test";
   ensureNexusBooted();
+  configureEngine({ signingSecret: "nexus-check-secret" });
 
   // -- Ontology -------------------------------------------------------------
   await check("ontology: core vocabulary seeded with four layers", () => {
@@ -335,10 +349,12 @@ await runWithTenant("nexus-test", async () => {
 
   await check("engine: successful transaction verifies with read-back evidence", async () => {
     const grant = grantFor(tenant, "agent-tx", "finance.invoice.create", { maximumAmount: 10_000, currency: "USD" });
+    const input = { invoiceNumber: `INV-${randomUUID().slice(0, 8)}`, customerRef: "AUTH-1", totalAmount: 1500, currency: "USD" };
     const outcome = await executeCapability({
       tenantId: tenant, actorId: "human-1", capability: "finance.invoice.create", connectorId: "netsuite-erp",
-      input: { invoiceNumber: `INV-${randomUUID().slice(0, 8)}`, customerRef: "AUTH-1", totalAmount: 1500, currency: "USD" },
-      grantId: grant.grantId, clusterId: undefined, humanApprovalToken: "approved-by-human-1",
+      input,
+      grantId: grant.grantId, clusterId: undefined,
+      humanApprovalToken: approve(tenant, "finance.invoice.create", grant.grantId, input),
     });
     assert.equal(outcome.status, "committed");
     assert.equal(outcome.verificationLevel, 3);
@@ -366,34 +382,103 @@ await runWithTenant("nexus-test", async () => {
 
   await check("engine: human-approval gate blocks before execution", async () => {
     const grant = grantFor(tenant, "agent-approval", "crm.customer.create", {});
+    const input = { displayName: "Needs Approval Co" };
+    const outcome = await executeCapability({
+      tenantId: tenant, actorId: "human-1", capability: "crm.customer.create", connectorId: "salesforce-crm",
+      input, grantId: grant.grantId,
+    }).catch((err) => ({ rejected: err }));
+    // No token: refused. A bare string is not an approval (the old bypass).
+    assert.ok(outcome.rejected, "execution without an approval token must be refused");
+    assert.match(outcome.rejected.message, /requires a verified human approval before execution/);
     await assert.rejects(
       () => executeCapability({
         tenantId: tenant, actorId: "human-1", capability: "crm.customer.create", connectorId: "salesforce-crm",
-        input: { displayName: "Needs Approval Co" }, grantId: grant.grantId,
+        input, grantId: grant.grantId, humanApprovalToken: "approved-by-human-1",
       }),
-      /requires explicit human approval/,
+      /requires a verified human approval before execution/,
     );
   });
 
   await check("engine: human approval satisfied executes and compensates on demand", async () => {
     const grant = grantFor(tenant, "agent-approval2", "crm.customer.create", {});
+    const input = { displayName: "Approved Co", email: "approved@example.com" };
     const outcome = await executeCapability({
       tenantId: tenant, actorId: "human-1", capability: "crm.customer.create", connectorId: "salesforce-crm",
-      input: { displayName: "Approved Co", email: "approved@example.com" }, grantId: grant.grantId,
-      humanApprovalToken: "approved-by-human-1",
+      input, grantId: grant.grantId,
+      humanApprovalToken: approve(tenant, "crm.customer.create", grant.grantId, input),
     });
     assert.equal(outcome.status, "committed");
     assert.equal(outcome.verificationLevel, 3);
+
+    // The token is single-use: a second verification of the same token is refused.
+    const once = approve(tenant, "crm.customer.create", grant.grantId, input);
+    const expected = { tenantId: tenant, capability: "crm.customer.create", grantId: grant.grantId, input };
+    verifyHumanApproval(once, expected);
+    assert.throws(() => verifyHumanApproval(once, expected), /already used/);
+  });
+
+  await check("engine: an approval is bound to its exact operation", async () => {
+    const grant = grantFor(tenant, "agent-approval3", "crm.customer.create", {});
+    const input = { displayName: "Bound Co", email: "bound@example.com" };
+    const other = { displayName: "Substituted Co", email: "substituted@example.com" };
+    const token = approve(tenant, "crm.customer.create", grant.grantId, input);
+    // Different input under the same grant: refused.
+    await assert.rejects(
+      () => executeCapability({
+        tenantId: tenant, actorId: "human-1", capability: "crm.customer.create", connectorId: "salesforce-crm",
+        input: other, grantId: grant.grantId, humanApprovalToken: token,
+      }),
+      /approval/i,
+    );
+    // Different grant: refused.
+    const secondGrant = grantFor(tenant, "agent-approval4", "crm.customer.create", {});
+    await assert.rejects(
+      () => executeCapability({
+        tenantId: tenant, actorId: "human-1", capability: "crm.customer.create", connectorId: "salesforce-crm",
+        input, grantId: secondGrant.grantId, humanApprovalToken: token,
+      }),
+      /approval/i,
+    );
+    // Expired token: refused.
+    const expired = approve(tenant, "crm.customer.create", grant.grantId, input, { ttlSeconds: -1 });
+    await assert.rejects(
+      () => executeCapability({
+        tenantId: tenant, actorId: "human-1", capability: "crm.customer.create", connectorId: "salesforce-crm",
+        input, grantId: grant.grantId, humanApprovalToken: expired,
+      }),
+      /approval/i,
+    );
+  });
+
+  await check("engine: a call token must be signed and may not be replayed", async () => {
+    const { token } = mintCallToken({
+      tenantId: tenant, connectorId: "salesforce-crm", capability: "crm.customer.read",
+      credentialRef: "salesforce-crm/oauth", ttlSeconds: 60,
+    });
+    const ctx = { tenantId: tenant, connectorId: "salesforce-crm", capability: "crm.customer.read" };
+    assert.deepEqual(verifyCallToken(token, ctx), { ok: true });
+    // Forged signature, another capability and expiry are all refusals.
+    const last = token.slice(-1);
+    const forged = `${token.slice(0, -1)}${last === "A" ? "B" : "A"}`;
+    assert.equal(verifyCallToken(forged, ctx).ok, false);
+    assert.equal(verifyCallToken(token, { ...ctx, capability: "finance.invoice.create" }).ok, false);
+    assert.equal(verifyCallToken(token, { ...ctx, tenantId: "another-tenant" }).ok, false);
+    const expired = mintCallToken({
+      tenantId: tenant, connectorId: "salesforce-crm", capability: "crm.customer.read",
+      credentialRef: "salesforce-crm/oauth", ttlSeconds: -1,
+    });
+    assert.equal(verifyCallToken(expired.token, ctx).ok, false);
   });
 
   await check("engine: upstream timeout is ambiguous -> compensation -> honest status", async () => {
     fleet.netsuite.setFault("timeout");
     try {
       const grant = grantFor(tenant, "agent-timeout", "finance.invoice.create", { maximumAmount: 10_000, currency: "USD" });
+      const input = { invoiceNumber: `INV-TO-${randomUUID().slice(0, 6)}`, customerRef: "AUTH-1", totalAmount: 10, currency: "USD" };
       const outcome = await executeCapability({
         tenantId: tenant, actorId: "human-1", capability: "finance.invoice.create", connectorId: "netsuite-erp",
-        input: { invoiceNumber: `INV-TO-${randomUUID().slice(0, 6)}`, customerRef: "AUTH-1", totalAmount: 10, currency: "USD" },
-        grantId: grant.grantId, humanApprovalToken: "approved-by-human-1",
+        input,
+        grantId: grant.grantId, humanApprovalToken: approve(tenant, "finance.invoice.create", grant.grantId, input),
       });
       // Timeout before effect: compensation cannot reverse what never happened,
       // so the engine reports needs_review rather than success or failure.
@@ -407,7 +492,7 @@ await runWithTenant("nexus-test", async () => {
   await check("engine: upstream ack-without-effect is refused, never reported as success", async () => {
     fleet.quickbooks.setFault("ack-no-effect");
     try {
-      const grant = grantFor(tenant, "agent-ack", "finance.invoice.replicate", {});
+      const grant = grantFor(tenant, "agent-ack", "finance.invoice.replicate", { maximumAmount: 100, currency: "USD" });
       const outcome = await executeCapability({
         tenantId: tenant, actorId: "human-1", capability: "finance.invoice.replicate", connectorId: "quickbooks-accounting",
         input: { invoiceNumber: `INV-ACK-${randomUUID().slice(0, 6)}`, totalAmount: 5, currency: "USD" },
@@ -422,11 +507,12 @@ await runWithTenant("nexus-test", async () => {
   await check("engine: failed verification triggers compensation and no success claim", async () => {
     fleet.sap.setFault("ack-no-effect");
     try {
-      const grant = grantFor(tenant, "agent-verify", "sales.order.create", {});
+      const grant = grantFor(tenant, "agent-verify", "sales.order.create", { maximumAmount: 1_000, currency: "USD" });
+      const input = { orderNumber: `SO-${randomUUID().slice(0, 8)}`, customerRef: "AUTH-1", totalAmount: 20, currency: "USD" };
       const outcome = await executeCapability({
         tenantId: tenant, actorId: "human-1", capability: "sales.order.create", connectorId: "sap-s4",
-        input: { orderNumber: `SO-${randomUUID().slice(0, 8)}`, customerRef: "AUTH-1", totalAmount: 20, currency: "USD" },
-        grantId: grant.grantId, humanApprovalToken: "approved-by-human-1",
+        input,
+        grantId: grant.grantId, humanApprovalToken: approve(tenant, "sales.order.create", grant.grantId, input),
       });
       assert.notEqual(outcome.status, "committed");
     } finally {
@@ -504,6 +590,69 @@ await runWithTenant("nexus-test", async () => {
     // The single-grant limitation is a real authority outcome: the second step
     // needs its own permission. The runner must report that honestly.
     assert.ok(["completed", "failed", "needs_review"].includes(result.status), result.status);
+  });
+
+  await check("process: a failed step reverses completed steps in reverse order", async () => {
+    const templateId = `tmpl-saga-${randomUUID().slice(0, 6)}`;
+    saveTemplate({
+      id: templateId, tenantId: tenant, name: "Saga", description: "two commits then a refusal", createdBy: "human-1",
+      steps: [
+        { id: "customer", action: "crm.customer.create", dependsOn: [] },
+        { id: "invoice", action: "finance.invoice.create", dependsOn: ["customer"], requiresHumanApproval: true },
+        { id: "order", action: "sales.order.create", dependsOn: ["invoice"], requiresHumanApproval: true },
+      ],
+      invariants: [], requiresHumanApproval: ["invoice", "order"],
+    });
+    const customerGrant = grantFor(tenant, "agent-saga", "crm.customer.create", {});
+    const invoiceGrant = grantFor(tenant, "agent-saga", "finance.invoice.create", { maximumAmount: 10_000, currency: "USD" });
+    const orderGrant = grantFor(tenant, "agent-saga", "sales.order.create", { maximumAmount: 1_000, currency: "USD" });
+    const invoiceInput = { invoiceNumber: `INV-S-${randomUUID().slice(0, 6)}`, customerRef: "AUTH-1", totalAmount: 10, currency: "USD" };
+    const customerInput = { displayName: "Saga Co" };
+    const result = await runProcess({
+      tenantId: tenant, actorId: "human-1", templateId,
+      inputs: {
+        customer: customerInput,
+        invoice: invoiceInput,
+        // Missing orderNumber: the contract rejects the step before it executes.
+        order: { customerRef: "AUTH-1", totalAmount: 5, currency: "USD" },
+      },
+      grantId: customerGrant.grantId,
+      grantIds: { invoice: invoiceGrant.grantId, order: orderGrant.grantId },
+      humanApprovalTokens: {
+        customer: approve(tenant, "crm.customer.create", customerGrant.grantId, customerInput),
+        invoice: approve(tenant, "finance.invoice.create", invoiceGrant.grantId, invoiceInput),
+      },
+    });
+    // Two steps committed before the third was refused; both must be reversed,
+    // newest first, through the governed reversal path (one ledger row each).
+    if (result.status !== "compensated") {
+      throw new Error(`saga status ${result.status}: ${JSON.stringify(result.compensations)}`);
+    }
+    assert.equal(result.compensations.length, 2);
+    assert.equal(result.compensations[0].status, "reversed");
+    assert.equal(result.compensations[1].status, "reversed");
+    const invoiceTx = result.steps.find((s) => s.stepId === "invoice").outcome;
+    const customerTx = result.steps.find((s) => s.stepId === "customer").outcome;
+    assert.equal(result.compensations[0].transactionId, invoiceTx.transactionId);
+    assert.equal(result.compensations[1].transactionId, customerTx.transactionId);
+    assert.ok(result.steps.some((s) => s.stepId === "order" && s.outcome.skipped === true));
+  });
+
+  await check("process: reversing another actor's work needs verified approval", async () => {
+    const grant = grantFor(tenant, "agent-owner", "crm.customer.create", {});
+    const input = { displayName: "Owned Co", email: `owned-${randomUUID().slice(0, 6)}@example.com` };
+    const outcome = await executeCapability({
+      tenantId: tenant, actorId: "human-1", capability: "crm.customer.create", connectorId: "salesforce-crm",
+      input, grantId: grant.grantId,
+      humanApprovalToken: approve(tenant, "crm.customer.create", grant.grantId, input),
+    });
+    assert.equal(outcome.status, "committed");
+    await assert.rejects(
+      () => reverseTransaction({
+        tenantId: tenant, actorId: "human-3", transactionId: outcome.transactionId, reason: "admin cleanup",
+      }),
+      /verified approval/,
+    );
   });
 
   await check("process: repair requires a committed transaction (no silent overwrites)", async () => {

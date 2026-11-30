@@ -137,7 +137,7 @@ flowchart LR
 6. [Authority and grants](06-authority-and-grants.md) — grants, attenuation, credential broker, ingestion tokens.
 7. [Transactions](07-transactions.md) — the saga state machine, outcomes, evidence.
 8. [Identity and graph](08-identity-and-graph.md) — entity resolution, merges, bitemporal facts, ACLs.
-9. [Processes](09-processes.md) — templates, the planner, the runner, and what is not automatic.
+9. [Processes](09-processes.md) — templates, the planner, the runner, and abort/reversal.
 10. [API and tools](10-api-and-tools.md) — the HTTP ops and the `nx_*` agent tools.
 11. [Testing](11-testing.md) — the reference fleet, fault injection, certification, `check:nexus`.
 12. [Troubleshooting](12-troubleshooting.md) — real error strings and what they mean.

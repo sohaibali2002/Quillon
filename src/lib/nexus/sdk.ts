@@ -5,6 +5,7 @@
 // executes a vendor call — the declared `execute` functions run inside the
 // governed execution engine only (principle 1).
 import { createHash } from "node:crypto";
+import { assertWithinScope } from "./authority";
 import type {
   CapabilityDefinition,
   ConnectorManifest,
@@ -149,6 +150,7 @@ export function buildExecutionContext(args: {
     deadline,
     idempotencyKey: "",
     signal: args.signal ?? new AbortController().signal,
+    guardScope: (request) => assertWithinScope(args.grant.scope, request),
     credentialBroker: args.credentialBroker,
     audit: args.audit,
   };

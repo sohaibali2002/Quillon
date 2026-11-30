@@ -60,6 +60,17 @@ export interface PlanOptions {
   minVerificationLevel?: number;
 }
 
+/**
+ * The business requirement a step's action implies. The last two segments are
+ * kept (`crm.customer.create` → `customer.create`) so negotiation cannot
+ * confuse one business object's verb with another's: `customer.create` and
+ * `invoice.create` stay distinct requirements.
+ */
+export function businessAction(action: string): string {
+  const parts = action.split(".").filter(Boolean);
+  return parts.slice(-2).join(".");
+}
+
 /** Compile a template into a plan; throws only on template structure errors. */
 export function planProcess(template: ProcessTemplate, options: PlanOptions = {}): ProcessPlan {
   if (!template.steps.length) throw new Error("template has no steps");
@@ -90,7 +101,7 @@ export function planProcess(template: ProcessTemplate, options: PlanOptions = {}
   const steps: PlannedStep[] = [];
   const unsatisfied: ProcessPlan["unsatisfied"] = [];
   for (const step of template.steps) {
-    const requirement = step.requirement ?? { action: step.action.replace(/^.*\.([a-z-]+)$/, "$1") };
+    const requirement = step.requirement ?? { action: businessAction(step.action) };
     const merged: NegotiationRequirement = {
       ...requirement,
       minDataAuthority: options.minDataAuthority ?? requirement.minDataAuthority,

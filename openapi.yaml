@@ -12,6 +12,7 @@ servers:
 tags:
   - name: governance
   - name: transactions
+  - name: nexus
   - name: graph
   - name: verify
   - name: worker
@@ -322,6 +323,405 @@ paths:
       responses:
         "200": { description: Servers and tools }
         "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      tags: [worker]
+      summary: Call a tool on an MCP server, or manage servers (admin)
+      responses:
+        "200": { description: Tool result }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "403": { description: Not admin }
+    delete:
+      tags: [worker]
+      summary: Remove an MCP server (admin)
+      responses:
+        "200": { description: Removed }
+        "403": { description: Not admin }
+  /api/nexus:
+    get:
+      tags: [nexus]
+      summary: Nexus status — module, tenant, registered connectors, capability count
+      responses:
+        "200": { description: Connector ids and capability count }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      tags: [nexus]
+      summary: One tenant-scoped op — status, ontology, connectors, mappings, entity resolution, events, reconciliation, grants, transactions, process templates/runs, negotiation
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [op]
+              properties:
+                op:
+                  type: string
+                  enum:
+                    - status
+                    - ontology-list
+                    - connector-register
+                    - connector-list
+                    - connector-get
+                    - compile
+                    - mapping-approve
+                    - mapping-reject
+                    - mapping-list
+                    - entity-resolve
+                    - cluster-history
+                    - ingestion-token
+                    - cluster-merge
+                    - cluster-unmerge
+                    - event-ingest
+                    - event-list
+                    - reconcile-detect
+                    - reconcile-list
+                    - reconcile-repair
+                    - grant-create
+                    - grant-revoke
+                    - grant-list
+                    - tx-execute
+                    - tx-get
+                    - tx-list
+                    - template-save
+                    - template-get
+                    - template-list
+                    - template-plan
+                    - process-run
+                    - negotiate
+                args:
+                  type: object
+                  description: >
+                    Op arguments. tx-execute needs capability, input, grantId and
+                    (for capabilities that declare it) a signed, single-use
+                    humanApprovalToken bound to the exact input; process-run
+                    takes templateId, inputs, grantIds and humanApprovalTokens.
+      responses:
+        "200": { description: Operation result }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { description: Insufficient role }
+        "429": { description: Rate limited (30 ops per minute per principal) }
+  /api/agent:
+    post:
+      tags: [agent]
+      summary: Run the tool-using agent loop for one message
+      responses:
+        "200": { description: Streamed agent result }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /api/auth/callback:
+    get:
+      tags: [auth]
+      summary: SSO/OIDC callback — exchanges the code, sets the session cookie
+      responses:
+        "302": { description: Redirect to the app or sign-in with a reason }
+  /api/auth/session:
+    get:
+      tags: [auth]
+      summary: Current session, identity and whether SSO is configured
+      responses:
+        "200": { description: Session or null }
+  /api/auth/signin:
+    get:
+      tags: [auth]
+      summary: Start SSO sign-in (state and nonce cookies, then the IdP redirect)
+      responses:
+        "302": { description: Redirect to the IdP }
+        "400": { $ref: "#/components/responses/BadRequest" }
+  /api/auth/signout:
+    get:
+      tags: [auth]
+      summary: Clear the session cookie and redirect
+      responses:
+        "302": { description: Redirect to the app }
+    post:
+      tags: [auth]
+      summary: Clear the session cookie
+      responses:
+        "200": { description: Signed out }
+  /api/brand:
+    get:
+      tags: [brand]
+      summary: Saved brand kit (colours, fonts, logos)
+      responses:
+        "200": { description: Brand or null }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      tags: [brand]
+      summary: Save a brand kit
+      responses:
+        "200": { description: Saved }
+        "400": { $ref: "#/components/responses/BadRequest" }
+    put:
+      tags: [brand]
+      summary: Replace the brand kit
+      responses:
+        "200": { description: Replaced }
+        "400": { $ref: "#/components/responses/BadRequest" }
+    delete:
+      tags: [brand]
+      summary: Remove the brand kit
+      responses:
+        "200": { description: Removed }
+  /api/chat:
+    post:
+      tags: [chat]
+      summary: Chat turn with tools, attachments and memory
+      responses:
+        "200": { description: Streamed answer }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /api/compaction:
+    get:
+      tags: [chat]
+      summary: Conversation compaction summary
+      responses:
+        "200": { description: Summary or null }
+    delete:
+      tags: [chat]
+      summary: Discard the stored compaction summary
+      responses:
+        "200": { description: Removed }
+  /api/computers:
+    get:
+      tags: [computers]
+      summary: List cloud computers and their reachability
+      responses:
+        "200": { description: Computers }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      tags: [computers]
+      summary: Add a computer, or check one (op)
+      responses:
+        "200": { description: Result }
+        "400": { $ref: "#/components/responses/BadRequest" }
+    delete:
+      tags: [computers]
+      summary: Remove a computer
+      responses:
+        "200": { description: Removed }
+  /api/config:
+    get:
+      tags: [config]
+      summary: Providers, models and the default model for this workspace
+      responses:
+        "200": { description: Config }
+  /api/connectors:
+    get:
+      tags: [connectors]
+      summary: Connector catalog and connected accounts (admin)
+      responses:
+        "200": { description: Catalog and accounts }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { description: Not admin }
+    delete:
+      tags: [connectors]
+      summary: Disconnect an account (admin)
+      responses:
+        "200": { description: Disconnected }
+        "403": { description: Not admin }
+  /api/connectors/token:
+    post:
+      tags: [connectors]
+      summary: Mint a short-lived connector token (admin)
+      responses:
+        "200": { description: Token }
+        "403": { description: Not admin }
+  /api/embeddings:
+    post:
+      tags: [embeddings]
+      summary: Embed text with the configured provider
+      responses:
+        "200": { description: Vectors }
+        "400": { $ref: "#/components/responses/BadRequest" }
+  /api/files:
+    get:
+      tags: [files]
+      summary: List this owner's attachments
+      responses:
+        "200": { description: Files }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      tags: [files]
+      summary: Upload an attachment (owner-scoped, size and type checked)
+      responses:
+        "200": { description: Stored file }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /api/forensics:
+    get:
+      tags: [forensics]
+      summary: Evaluation Forensics runs, findings and calibration
+      responses:
+        "200": { description: Runs and findings }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      tags: [forensics]
+      summary: One forensics op (corpus, twin, debrief, disposition, calibration, export)
+      responses:
+        "200": { description: Operation result }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /api/generate:
+    post:
+      tags: [generate]
+      summary: Generate long-form text (documents, sections) with a model
+      responses:
+        "200": { description: Streamed text }
+        "400": { $ref: "#/components/responses/BadRequest" }
+  /api/governance:
+    get:
+      tags: [governance]
+      summary: Recovery and governance status for admins
+      responses:
+        "200": { description: Status }
+        "403": { description: Not admin }
+    post:
+      tags: [governance]
+      summary: Run recovery (admin)
+      responses:
+        "200": { description: Recovery result }
+        "403": { description: Not admin }
+  /api/graph:
+    get:
+      tags: [graph]
+      summary: Knowledge-graph statistics
+      responses:
+        "200": { description: Counts }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      tags: [graph]
+      summary: Upsert entities and edges (admin)
+      responses:
+        "200": { description: Upserted }
+        "403": { description: Not admin }
+  /api/health:
+    get:
+      tags: [system]
+      summary: Liveness probe
+      responses:
+        "200": { description: "{ ok: true }" }
+  /api/jobs:
+    get:
+      tags: [jobs]
+      summary: List jobs and their runs
+      responses:
+        "200": { description: Jobs }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      tags: [jobs]
+      summary: Create a job
+      responses:
+        "200": { description: Created }
+        "400": { $ref: "#/components/responses/BadRequest" }
+    put:
+      tags: [jobs]
+      summary: Update a job
+      responses:
+        "200": { description: Updated }
+    delete:
+      tags: [jobs]
+      summary: Delete a job
+      responses:
+        "200": { description: Deleted }
+  /api/memory:
+    get:
+      tags: [memory]
+      summary: List saved memory facts
+      responses:
+        "200": { description: Facts }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      tags: [memory]
+      summary: Save a fact
+      responses:
+        "200": { description: Saved }
+        "400": { $ref: "#/components/responses/BadRequest" }
+    delete:
+      tags: [memory]
+      summary: Forget a fact
+      responses:
+        "200": { description: Forgotten }
+  /api/orchestration:
+    get:
+      tags: [orchestration]
+      summary: List pipeline runs
+      responses:
+        "200": { description: Runs }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      tags: [orchestration]
+      summary: plan, run, run-durable, resume or validate a tool pipeline
+      responses:
+        "200": { description: Operation result }
+        "400": { $ref: "#/components/responses/BadRequest" }
+  /api/packages:
+    get:
+      tags: [packages]
+      summary: Industry packages and their tools
+      responses:
+        "200": { description: Packages }
+    post:
+      tags: [packages]
+      summary: Install or remove an industry package
+      responses:
+        "200": { description: Installed state }
+        "400": { $ref: "#/components/responses/BadRequest" }
+  /api/sandbox:
+    get:
+      tags: [sandbox]
+      summary: Sandbox capability status and limits
+      responses:
+        "200": { description: Limits and isolation state }
+    post:
+      tags: [sandbox]
+      summary: Run submitted code in the jailed, resource-capped sandbox
+      responses:
+        "200": { description: stdout, stderr, exit code }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "403": { description: Not a member }
+  /api/setup:
+    get:
+      tags: [system]
+      summary: Whether the workspace still needs first-run setup
+      responses:
+        "200": { description: Setup state }
+  /api/skills:
+    get:
+      tags: [skills]
+      summary: Available skills (project, user, built-in)
+      responses:
+        "200": { description: Skills }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /api/structured:
+    post:
+      tags: [structured]
+      summary: Structured-output extraction against a JSON schema
+      responses:
+        "200": { description: Parsed object }
+        "400": { $ref: "#/components/responses/BadRequest" }
+  /api/studio:
+    get:
+      tags: [studio]
+      summary: Saved studio pieces (decks, documents)
+      responses:
+        "200": { description: Pieces }
+    post:
+      tags: [studio]
+      summary: Create or update a studio piece
+      responses:
+        "200": { description: Saved }
+        "400": { $ref: "#/components/responses/BadRequest" }
+    delete:
+      tags: [studio]
+      summary: Delete a studio piece
+      responses:
+        "200": { description: Deleted }
+  /api/workflow:
+    post:
+      tags: [workflow]
+      summary: Run a named workflow (markdown workflow files)
+      responses:
+        "200": { description: Streamed run }
+        "400": { $ref: "#/components/responses/BadRequest" }
 components:
   responses:
     Unauthorized:

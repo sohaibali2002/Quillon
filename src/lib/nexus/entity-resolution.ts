@@ -41,6 +41,10 @@ export interface ResolvedEntity {
   created: boolean;
   confidence: number;
   matchedOn: string;
+  /** True when strong display-name candidates exist and a human must decide. */
+  needsReview?: boolean;
+  /** Clusters the record resembles; never merged automatically. */
+  candidateClusterIds?: string[];
 }
 
 /** Deterministic identity key from the ontology type's identity fields. */
@@ -106,33 +110,47 @@ export function resolveEntity(tenantId: string, entity: NormalizedEntity): Resol
     };
   }
 
-  // 3. probabilistic match on display name
+  // 3. similarity proposes, never merges. Two organisations legitimately share
+  // nearly identical legal names; an automatic attach on a fuzzy score is a
+  // silent data corruption that is expensive to unwind. The new record is
+  // created as its own cluster and the strong candidates are returned (and
+  // audited) for a human merge decision.
   const name = displayName(entity);
+  let reviewCandidates: string[] = [];
   if (name) {
     const candidates = db
       .prepare(
-        `SELECT DISTINCT c.id, m.matched_on, m.confidence FROM nexus_clusters c
+        `SELECT DISTINCT c.id FROM nexus_clusters c
          JOIN nexus_cluster_members m ON m.cluster_id = c.id
          WHERE c.tenant_id = ? AND c.ontology_type = ?`,
       )
       .all(tenantId, entity.ontologyType) as Record<string, unknown>[];
-    for (const candidate of candidates) {
-      const memberName = getMemberDisplayName(tenantId, String(candidate.id));
-      if (!memberName) continue;
-      const score = similarity(name, memberName);
-      if (score >= MERGE_THRESHOLD) {
-        return attachMember(tenantId, entity, String(candidate.id), "probabilistic-display-name", score, now);
-      }
-    }
+    reviewCandidates = candidates
+      .filter((candidate) => {
+        const memberName = getMemberDisplayName(tenantId, String(candidate.id));
+        return !!memberName && similarity(name, memberName) >= MERGE_THRESHOLD;
+      })
+      .map((candidate) => String(candidate.id));
   }
 
   // 4. new cluster
   const clusterId = randomUUID();
   db.prepare(
     `INSERT INTO nexus_clusters (id, tenant_id, ontology_type, resolution, created_at, updated_at)
-     VALUES (?, ?, ?, 'deterministic', ?, ?)`,
-  ).run(clusterId, tenantId, entity.ontologyType, now, now);
-  return attachMember(tenantId, entity, clusterId, "new-cluster", 1, now);
+     VALUES (?, ?, ?, ?, ?, ?)`,
+  ).run(clusterId, tenantId, entity.ontologyType, reviewCandidates.length ? "requires_human" : "deterministic", now, now);
+  if (reviewCandidates.length) {
+    db.prepare(
+      `INSERT INTO nexus_audit (tenant_id, actor_id, action, subject, detail, trace_id, at)
+       VALUES (?, 'system', 'nexus.entity.review-candidates', ?, ?, NULL, ?)`,
+    ).run(
+      tenantId, clusterId,
+      JSON.stringify({ sourceConnector: entity.sourceConnector, sourceType: entity.sourceType, sourceId: entity.sourceId, candidates: reviewCandidates }),
+      now,
+    );
+  }
+  const resolved = attachMember(tenantId, entity, clusterId, reviewCandidates.length ? "new-cluster-needs-review" : "new-cluster", 1, now);
+  return reviewCandidates.length ? { ...resolved, needsReview: true, candidateClusterIds: reviewCandidates } : resolved;
 }
 
 function getMemberDisplayName(tenantId: string, clusterId: string): string | null {

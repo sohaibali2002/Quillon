@@ -16,6 +16,7 @@
     "check:forensics": "node --no-warnings --loader ./scripts/ts-resolve.mjs scripts/check-forensics.mjs",
     "check:connectors": "node --no-warnings --loader ./scripts/ts-resolve.mjs scripts/check-connector-contract.mjs && node --no-warnings scripts/check-hubspot-contract.mjs",
     "check:nexus": "node --no-warnings --loader ./scripts/ts-resolve.mjs scripts/check-nexus.mjs",
+    "check:api": "node scripts/check-api-contract.mjs",
     "check:security": "node --no-warnings --loader ./scripts/ts-resolve.mjs scripts/check-security.mjs",
     "check:audit": "node scripts/check-audit.mjs"
   },

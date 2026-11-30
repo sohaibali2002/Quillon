@@ -82,6 +82,7 @@ interface CapArgs {
   outputSchema: CapabilityDefinition["outputSchema"];
   preconditions?: string[];
   requiresHumanApproval?: boolean;
+  completionPolicy?: CapabilityDefinition["completionPolicy"];
   run(input: Record<string, unknown>, backend: SimulatedBackend): Promise<unknown>;
   verify?(input: Record<string, unknown>, output: unknown, backend: SimulatedBackend): Promise<VerificationResult>;
   compensate?(input: Record<string, unknown>, output: unknown, backend: SimulatedBackend): Promise<{ compensated: boolean; partial: boolean; details: Record<string, unknown> }>;
@@ -103,16 +104,33 @@ function makeCapability(backend: SimulatedBackend, args: CapArgs): CapabilityDef
     reliability: args.reliability ?? 0.97,
     requiresHumanApproval: args.requiresHumanApproval,
     compensation: args.compensation,
+    completionPolicy: args.completionPolicy,
     async execute(input, ctx) {
       // Deadline awareness: a connector must respect the engine's deadline.
       if (Date.now() > new Date(ctx.deadline).getTime()) {
         throw new Error(`deadline exceeded before ${args.name} could run`);
       }
-      const result = await args.run((input ?? {}) as Record<string, unknown>, backend);
+      // Boundary scope check: the connector refuses an effect outside the
+      // attenuated grant before it touches the vendor system.
+      const record = (input ?? {}) as Record<string, unknown>;
+      ctx.guardScope({
+        amount: typeof record.amount === "number" ? record.amount
+          : typeof record.totalAmount === "number" ? record.totalAmount : undefined,
+        currency: typeof record.currency === "string" ? record.currency : undefined,
+      });
+      const result = await args.run(record, backend);
       return requireEffect(result, backend);
     },
     async verify(input, output) {
-      if (!args.verify) return { level: 0, passed: true, details: { note: "acknowledged only" } };
+      if (!args.verify) {
+        // No verifier and no explicit acknowledgement-only declaration: the
+        // engine treats this as unverified, so say so instead of claiming.
+        return {
+          level: 0,
+          passed: false,
+          details: { error: `${args.name} declares no verifier; acknowledgement alone is not verification` },
+        };
+      }
       return args.verify((input ?? {}) as Record<string, unknown>, output, backend);
     },
     async compensate(input, output) {

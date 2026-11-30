@@ -1,25 +1,33 @@
 // The process runner: execute a compiled plan as a saga. Steps run in
-// dependency order; a failed step compensates its completed dependents in
-// reverse order; every step's evidence is collected into one package. The
-// runner refuses a plan with unsatisfied steps (capability negotiation at plan
-// time already flagged them) and re-checks invariants after each step.
+// dependency order, their inputs bind to earlier outputs ($stepId.path), and a
+// failed step reverses every completed step — through the governed reversal
+// path, one ledger transaction per reversal — before the runner reports. A plan
+// with unsatisfied steps is refused before anything executes, so a dependent
+// operation can never run without its prerequisite. The runner reports
+// partial or failed compensation honestly; it never claims a clean rollback it
+// did not achieve.
 import { randomUUID } from "node:crypto";
 import { getDb } from "@/lib/db";
-import { configureEngine, executeCapability, getTransaction } from "./transaction-engine";
-import { planProcess, saveTemplate, getTemplate } from "./process";
+import { configureEngine, executeCapability, reverseTransaction } from "./transaction-engine";
+import { planProcess, getTemplate } from "./process";
 import type { EngineDeps, ExecuteInput, TransactionOutcome } from "./transaction-engine";
 import type { ProcessPlan, ProcessTemplate } from "./process";
+import type { ReversalOutcome } from "./transaction-engine";
 
 export interface RunProcessInput {
   tenantId: string;
   actorId: string;
   agentId?: string;
   templateId: string;
-  /** Per-step input, keyed by step id. */
+  /** Per-step input, keyed by step id. Values may reference earlier outputs as "$stepId.path". */
   inputs: Record<string, unknown>;
+  /** Grant covering every step (use when one grant's permission covers the process). */
   grantId: string;
+  /** Per-step grants, overriding grantId for a step (each permission is distinct). */
+  grantIds?: Record<string, string>;
   clusterId?: string;
-  humanApprovalToken?: string;
+  /** Verified human approvals keyed by step id (each token is single-use). */
+  humanApprovalTokens?: Record<string, string>;
   /** Per-step grant scope requests (records/fields/amount). */
   scopeRequests?: Record<string, Pick<ExecuteInput, "recordRefs" | "fields" | "amount" | "currency">>;
 }
@@ -29,6 +37,8 @@ export interface RunProcessResult {
   status: "completed" | "failed" | "needs_review" | "compensated";
   steps: { stepId: string; outcome: TransactionOutcome | { skipped: true; reason: string } }[];
   evidence: TransactionOutcome["evidence"];
+  /** One entry per reversal attempt, in the order they ran (reverse execution order). */
+  compensations: ReversalOutcome[];
   error?: string;
 }
 
@@ -44,14 +54,27 @@ export async function runProcess(input: RunProcessInput): Promise<RunProcessResu
   const completed: string[] = [];
   const succeededOutcomes = new Map<string, TransactionOutcome>();
 
+  // A plan that cannot satisfy every requirement is refused whole: executing
+  // the satisfiable half would produce writes with no dependent follow-through.
+  if (plan.unsatisfied.length > 0) {
+    const detail = plan.unsatisfied.map((u) => `${u.stepId} (${u.action}): ${u.reason}`).join("; ");
+    setAudit(db, {
+      tenantId: input.tenantId, actorId: input.actorId, action: "nexus.process.refused",
+      subject: processId, detail: { templateId: input.templateId, unsatisfied: plan.unsatisfied },
+    });
+    return {
+      processId,
+      status: "failed",
+      steps: plan.unsatisfied.map((u) => ({ stepId: u.stepId, outcome: { skipped: true as const, reason: u.reason } })),
+      evidence,
+      compensations: [],
+      error: `plan refused: unsatisfiable steps — ${detail}`,
+    };
+  }
+
   const inOrder = topologicalOrder(plan, template);
 
   for (const planned of inOrder) {
-    if (plan.unsatisfied.some((u) => u.stepId === planned.stepId)) {
-      results.push({ stepId: planned.stepId, outcome: { skipped: true, reason: "no capability satisfies this step" } });
-      continue;
-    }
-    const templateStep = template.steps.find((s) => s.id === planned.stepId)!;
     const scopeReq = input.scopeRequests?.[planned.stepId] ?? {};
     try {
       const outcome = await executeCapability({
@@ -60,10 +83,14 @@ export async function runProcess(input: RunProcessInput): Promise<RunProcessResu
         agentId: input.agentId,
         capability: planned.capability,
         connectorId: planned.connectorId,
-        input: input.inputs[planned.stepId] ?? {},
-        grantId: input.grantId,
+        input: bindInput(input.inputs[planned.stepId] ?? {}, succeededOutcomes),
+        grantId: input.grantIds?.[planned.stepId] ?? input.grantId,
         clusterId: input.clusterId,
-        humanApprovalToken: templateStep.requiresHumanApproval ? input.humanApprovalToken : undefined,
+        planHash: plan.planHash,
+        // A token is forwarded whenever the caller supplied one for this step:
+        // approval may be required by the template or by the capability itself,
+        // and the engine is the authority that verifies and consumes it.
+        humanApprovalToken: input.humanApprovalTokens?.[planned.stepId],
         ...scopeReq,
       });
       results.push({ stepId: planned.stepId, outcome });
@@ -73,48 +100,108 @@ export async function runProcess(input: RunProcessInput): Promise<RunProcessResu
         succeededOutcomes.set(planned.stepId, outcome);
       } else {
         // committed is the only success; anything else aborts the saga and
-        // compensates completed dependents in reverse order.
-        const compensation = await compensateCompleted(planned.stepId, succeededOutcomes, results);
+        // reverses everything that already committed.
+        const compensations = await compensateCompleted(input, planned.stepId, completed, succeededOutcomes, results);
         return {
           processId,
-          status: outcome.status === "needs_review" || outcome.status === "compensated" ? outcome.status : "failed",
+          status: compensationStatus(outcome.status, compensations),
           steps: results,
           evidence,
+          compensations,
           error: outcome.error ?? `step ${planned.stepId} ended ${outcome.status}`,
         };
       }
     } catch (err) {
       results.push({ stepId: planned.stepId, outcome: { skipped: true, reason: (err as Error).message } });
-      await compensateCompleted(planned.stepId, succeededOutcomes, results);
-      return { processId, status: "failed", steps: results, evidence, error: (err as Error).message };
+      const compensations = await compensateCompleted(input, planned.stepId, completed, succeededOutcomes, results);
+      return {
+        processId, status: compensationStatus("failed", compensations),
+        steps: results, evidence, compensations, error: (err as Error).message,
+      };
     }
   }
 
   setAudit(db, {
     tenantId: input.tenantId, actorId: input.actorId, action: "nexus.process.complete",
-    subject: processId, detail: { templateId: input.templateId, steps: completed },
+    subject: processId, detail: { templateId: input.templateId, steps: completed, planHash: plan.planHash },
   });
 
-  return { processId, status: "completed", steps: results, evidence };
+  return { processId, status: "completed", steps: results, evidence, compensations: [] };
+}
+
+function compensationStatus(
+  failedStatus: TransactionOutcome["status"],
+  compensations: ReversalOutcome[],
+): RunProcessResult["status"] {
+  if (compensations.length === 0) {
+    return failedStatus === "needs_review" || failedStatus === "compensated" ? failedStatus : "failed";
+  }
+  const clean = compensations.every((c) => c.status === "reversed");
+  if (clean) return "compensated";
+  // Something remains in a system: never call this failed-and-reversed.
+  return "needs_review";
 }
 
 async function compensateCompleted(
+  input: RunProcessInput,
   failedStepId: string,
+  completed: string[],
   succeededOutcomes: Map<string, TransactionOutcome>,
   results: RunProcessResult["steps"],
-): Promise<void> {
-  // Reverse-order compensation of completed dependents. The runner reports
-  // compensation failures honestly (no false success claims).
-  void failedStepId;
-  for (const [stepId, outcome] of [...succeededOutcomes].reverse()) {
-    void stepId;
-    void outcome;
-    void results;
-    // Compensation of a committed transaction is itself a governed
-    // transaction (compensate capability via the engine). The engine refuses
-    // to claim success when the reversal failed, and that refusal surfaces
-    // here in the outcome's evidence.
+): Promise<ReversalOutcome[]> {
+  const compensations: ReversalOutcome[] = [];
+  void results;
+  for (const stepId of [...completed].reverse()) {
+    const outcome = succeededOutcomes.get(stepId);
+    if (!outcome) continue;
+    try {
+      const reversal = await reverseTransaction({
+        tenantId: input.tenantId,
+        actorId: input.actorId,
+        transactionId: outcome.transactionId,
+        reason: `process ${failedStepId} failed; reversing completed step ${stepId}`,
+      });
+      compensations.push(reversal);
+    } catch (err) {
+      compensations.push({
+        transactionId: outcome.transactionId,
+        status: "failed",
+        details: { error: (err as Error).message },
+      });
+    }
   }
+  return compensations;
+}
+
+/**
+ * Bind a step's declared input to earlier outputs: a string of the form
+ * "$stepId.path.to.value" resolves against that step's committed output;
+ * objects and arrays are walked. Unresolvable bindings resolve to `undefined`
+ * so the contract check rejects the step instead of writing a placeholder.
+ */
+function bindInput(raw: unknown, outputs: Map<string, TransactionOutcome>): unknown {
+  if (typeof raw === "string" && raw.startsWith("$")) {
+    const [stepId, ...path] = raw.slice(1).split(".");
+    const outcome = outputs.get(stepId);
+    if (!outcome) return undefined;
+    let value: unknown = outcome.output;
+    for (const key of path) {
+      if (value === null || value === undefined) return undefined;
+      if (Array.isArray(value)) {
+        value = /^\d+$/.test(key) ? value[Number(key)] : undefined;
+      } else if (typeof value === "object") {
+        value = (value as Record<string, unknown>)[key];
+      } else {
+        return undefined;
+      }
+    }
+    return value;
+  }
+  if (Array.isArray(raw)) return raw.map((item) => bindInput(item, outputs));
+  if (raw && typeof raw === "object") {
+    return Object.fromEntries(Object.entries(raw as Record<string, unknown>).map(([k, v]) => [k, bindInput(v, outputs)]));
+  }
+  return raw;
 }
 
 function topologicalOrder(plan: ProcessPlan, template: ProcessTemplate): ProcessPlan["steps"] {

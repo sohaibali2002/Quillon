@@ -36,6 +36,9 @@ export type FactOwnership =
 
 export type VerificationLevel = 0 | 1 | 2 | 3 | 4;
 
+/** How a capability may claim completion (see CapabilityDefinition). */
+export type CompletionPolicy = "verify" | "acknowledge";
+
 export const VERIFICATION_LEVEL_NAMES: Record<VerificationLevel, string> = {
   0: "acknowledged",
   1: "read-back",
@@ -134,6 +137,15 @@ export interface CapabilityDefinition {
   reliability: number;
   /** Human approval is mandatory before this capability executes. */
   requiresHumanApproval?: boolean;
+  /**
+   * How completion is judged. `verify` (the default) means the connector must
+   * read the result back; `acknowledge` is an explicit, reviewed statement
+   * that the upstream system offers no read-back, so an accepted
+   * acknowledgement is the strongest evidence available. There is no third
+   * value: a capability with neither a verifier nor this declaration can never
+   * be reported as committed.
+   */
+  completionPolicy?: CompletionPolicy;
   execute(input: unknown, ctx: ExecutionContext): Promise<unknown>;
   verify?(input: unknown, output: unknown, ctx: ExecutionContext): Promise<VerificationResult>;
   compensate?(input: unknown, output: unknown, ctx: ExecutionContext): Promise<CompensationResult>;
@@ -210,6 +222,15 @@ export interface CapabilityGrantScope {
   classificationCeiling?: DataClassification;
 }
 
+/** A scope check made at the connector boundary (`ctx.guardScope`). */
+export interface GrantScopeRequest {
+  recordRefs?: string[];
+  fields?: string[];
+  amount?: number;
+  currency?: string;
+  classification?: DataClassification;
+}
+
 export interface CredentialBroker {
   /** Narrowly-scoped, short-lived credential material for one call. The
    * connector never receives the stored secret itself. */
@@ -232,6 +253,12 @@ export interface ExecutionContext {
   deadline: string;
   idempotencyKey: string;
   signal: AbortSignal;
+  /**
+   * The scope guard for the *attenuated* grant this execution runs under:
+   * a connector calls it before any effect it can describe (amount, currency,
+   * record refs, fields, classification) and an out-of-scope request throws.
+   */
+  guardScope(request: GrantScopeRequest): void;
   credentialBroker: CredentialBroker;
   audit: AuditWriter;
 }

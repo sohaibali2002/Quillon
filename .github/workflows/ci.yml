@@ -44,6 +44,7 @@ jobs:
       - run: npm run check:orchestration
       - run: npm run check:forensics
       - run: npm run check:nexus
+      - run: npm run check:api
       - run: npm run check:security
 
   # The image the release would ship: built from the same Dockerfile and run,

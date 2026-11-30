@@ -472,8 +472,8 @@ export async function POST(req: Request) {
           inputs: (args.inputs as Record<string, unknown>) ?? {},
           grantId: str("grantId"),
           clusterId: typeof args.clusterId === "string" ? args.clusterId : undefined,
-          humanApprovalToken: typeof args.humanApprovalToken === "string" ? args.humanApprovalToken : undefined,
           scopeRequests: (args.scopeRequests as never) ?? undefined,
+          humanApprovalTokens: (args.humanApprovalTokens as Record<string, string>) ?? undefined,
         });
         audit(req, gate, "nexus.process.run", "nexus", { process: result.processId, status: result.status, template: str("templateId") });
         return json(result);

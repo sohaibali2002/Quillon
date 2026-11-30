@@ -1084,4 +1084,69 @@ const MIGRATIONS = [
         ON verification_reports (org, file_sha256);
     `,
   },
+  {
+    id: 30,
+    name: "nexus-approvals-and-idempotency",
+    sql: `
+      -- Human approvals: a signed, expiring, single-use token bound to the
+      -- tenant, capability, grant, exact input hash and (when planned) plan
+      -- hash. Presence of a token is never the test; verification is.
+      CREATE TABLE IF NOT EXISTS nexus_approvals (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        capability TEXT NOT NULL,
+        grant_id TEXT NOT NULL,
+        input_hash TEXT NOT NULL,
+        plan_hash TEXT,
+        approver_id TEXT NOT NULL,
+        token TEXT NOT NULL,
+        issued_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        consumed_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS nexus_approvals_lookup
+        ON nexus_approvals (tenant_id, capability, consumed_at);
+
+      -- Idempotent-write reservations: the row is inserted *before* the call
+      -- (one atomic claim per tenant/connector/capability/input), not read
+      -- then written, so two concurrent identical requests cannot both run.
+      CREATE TABLE IF NOT EXISTS nexus_idempotency (
+        tenant_id TEXT NOT NULL,
+        connector_id TEXT NOT NULL,
+        capability TEXT NOT NULL,
+        input_hash TEXT NOT NULL,
+        tx_id TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (tenant_id, connector_id, capability, input_hash)
+      );
+      CREATE INDEX IF NOT EXISTS nexus_idempotency_tx ON nexus_idempotency (tx_id);
+
+      -- Reversal bookkeeping for sagas: which transaction was reversed, by
+      -- which reversal transaction, and how completely.
+      CREATE TABLE IF NOT EXISTS nexus_reversals (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        transaction_id TEXT NOT NULL,
+        reversal_tx_id TEXT,
+        status TEXT NOT NULL CHECK (status IN ('reversed','partially_reversed','not_reversible','failed')),
+        detail TEXT NOT NULL DEFAULT '{}',
+        actor_id TEXT NOT NULL,
+        at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS nexus_reversals_tx ON nexus_reversals (tenant_id, transaction_id, at);
+    `,
+  },
+  {
+    id: 31,
+    name: "nexus-transaction-actors",
+    sql: `
+      -- Who a committed effect belongs to. Without this the reversal guard
+      -- could not tell the accountable human (who may reverse their agent's
+      -- work) from someone else (who needs a verified approval): the column
+      -- was missing and every reversal looked like "another actor's".
+      ALTER TABLE nexus_transactions ADD COLUMN actor_id TEXT NOT NULL DEFAULT '';
+      ALTER TABLE nexus_transactions ADD COLUMN agent_id TEXT;
+      CREATE INDEX IF NOT EXISTS nexus_tx_actor ON nexus_transactions (tenant_id, actor_id);
+    `,
+  },
 ];

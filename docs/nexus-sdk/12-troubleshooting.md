@@ -126,9 +126,10 @@ Run the repair as a real `tx-execute`, then cite that transaction id.
 - **Same value, no fact.** Re-ingesting an identical value inserts nothing (and
   that is `PASS`, not a missing write).
 - **Timeout ≠ failure.** See [Transactions](07-transactions.md#1-a-timeout-is-not-a-failure).
-- **Process cascade is not automatic.** See
-  [Processes](09-processes.md#not-automatic-yet) before relying on
-  `compensationAction`.
+- **Reverse relies on each capability's `compensation`.** Committed steps are
+  reversed in reverse order on abort via their own declared compensation; a
+  capability without one leaves the process in `needs_review`. See
+  [Processes](09-processes.md#abort-and-reversal).
 
 ## Getting help from the suite
 

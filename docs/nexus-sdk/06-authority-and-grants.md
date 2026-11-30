@@ -133,10 +133,16 @@ Behind `acquire`:
    `no credential registered for connector <id>`.
 
 **What the token is and is not.** It is a bearer capability: short-lived and
-scoped to one connector and one capability, and it is *derived* from the secret,
-so leaking it does not leak the secret. It is not a signed statement the vendor
-verifies — `verifyCallToken` only checks the `nx.` shape. Do not build a
-vendor-side authorization decision on it.
+scoped to one tenant, one connector and one capability. It is HMAC-signed with
+the broker's signing secret and `verifyCallToken(token, expectation)` checks the
+signature (`safeEqual` over the MAC), the expiry, and that the token's tenant,
+connector and capability match what the caller is about to do — a token minted
+for `invoice.create` is rejected at `customer.create`. It is *derived* from the
+secret, so leaking it does not leak the secret and revoking the credential
+invalidates nothing already minted (it expires within the TTL). It is not a
+vendor-signed credential: a third-party endpoint cannot verify it without the
+broker's signing secret, so do not build a vendor-side authorization decision on
+it — verify it in the connector process that holds the secret.
 
 ## Graph write authority
 

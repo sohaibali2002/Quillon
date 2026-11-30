@@ -34,7 +34,7 @@ const quoteToCash: ProcessTemplate = {
 | `steps[].dependsOn` | Step ids that must finish first. Empty = no ordering constraint. |
 | `steps[].contributes` | Fields this step writes; used for the ownership gate. |
 | `steps[].requiresHumanApproval` | Forces the approval token on that step. |
-| `steps[].compensationAction` | The reversing capability to run if the process aborts after this step (declared; see limits below). |
+| `steps[].compensationAction` | Declared intent for the reversing capability (recorded on the plan; the runner reverses through each transaction's own declared `compensation` — see Abort and reversal). |
 | `invariants[]` | Invariant names checked for the process. |
 | `createdBy` | The human who owns the template. |
 
@@ -148,24 +148,39 @@ Semantics that matter:
 - **Steps that depend on an aborted step never run** — the loop returns on the
   first non-committed outcome.
 
-## Not automatic yet
+## Abort and reversal
 
-Two declarations exist and are recorded but are not yet enforced by the runner;
-know them before writing a safety argument:
+When a step ends in `needs_review`, `compensated` or `failed`, or throws, the
+runner calls `compensateCompleted`, which walks the steps that already returned
+`committed` **in reverse order** and calls `reverseTransaction` on each one's
+executed transaction. Every reversal writes a ledger row and evidence, and the
+process reports one `ReversalOutcome` per reversed step:
 
-1. **Reverse-order compensation across steps.** `ProcessStep.compensationAction`
-   is in the template and `compensateCompleted` is called on abort, but it
-   currently performs no work (each step's own transaction has already
-   compensated itself if its verification failed). A step that committed and is
-   later aborted by a sibling is **not** reversed automatically today.
+- all reversals `reversed` → process status `compensated`
+- any reversal not `reversed` → process status `needs_review` (something may
+  still exist in a vendor system; never reported as cleanly undone)
+- no completed step to reverse → the step's own terminal status passes through
+
+A control check in `check-nexus.mjs` pins reverse order and cross-actor refusal
+(a process run by one actor cannot reverse another actor's transaction).
+
+Two things remain declared-only, so know them before writing a safety argument:
+
+1. **`ProcessStep.compensationAction`** is recorded on the plan as intent, but
+   the runner does not execute it. Reversal runs each transaction's own declared
+   `compensation` through `reverseTransaction`; a committed step whose
+   capability declared no compensation cannot be undone by the runner and
+   leaves the process in `needs_review`.
 2. **Template-level approval list.** `requiresHumanApproval` at the process
    level is carried into the plan; per-step approval is enforced through
-   `templateStep.requiresHumanApproval`. A process-level token alone does not
-   satisfy a step that has its own flag.
+   `templateStep.requiresHumanApproval`, and a verified approval token supplied
+   for a step is forwarded to the engine (single use, bound to the grant and
+   input). A process-level token alone does not satisfy a step that has its own
+   flag.
 
-Anything that must be reversible across systems today should therefore be
-modelled as a single capability whose `compensate` reverses the whole effect,
-or orchestrated with explicit compensating capabilities in later steps.
+Anything that must be reversible across systems should therefore be modelled as
+a single capability whose `compensate` reverses the whole effect, or built from
+steps whose capabilities each declare a compensation.
 
 ## When to use a process vs. one capability
 
@@ -181,8 +196,8 @@ or orchestrated with explicit compensating capabilities in later steps.
 - [ ] Every step's `action` is either an exact capability name or a bare verb
       you have checked resolves via negotiation.
 - [ ] `dependsOn` reflects real data dependencies, not just desired order.
-- [ ] Each write step names a `compensationAction` even though the cascade is
-      not automatic — it documents intent for the review flow.
+- [ ] Each write step's capability declares a `compensation`; the runner
+      reverses committed steps in reverse order through it.
 - [ ] `planHash` from the plan is stored with the approval you hand to
       `executeCapability` when the grant carries one.
 - [ ] `inputs` are provided per step id; the runner does not infer them.

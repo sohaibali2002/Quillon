@@ -1,5 +1,30 @@
 # Changelog
 
+## 2026-11-30 (Nexus: enforced compensation and call-token verification)
+
+- Process runner now performs **reverse-order compensation**: when a step ends
+  `needs_review`, `compensated` or `failed`, every already-committed step is
+  reversed through `reverseTransaction` in reverse order, each with a ledger row
+  and evidence. Status is `compensated` only when every reversal reports
+  `reversed`; otherwise `needs_review`. Cross-actor reversal is refused
+  (`nexus_transactions.actor_id`, migration 31).
+- `verifyCallToken` is no longer a shape check: it verifies the HMAC signature,
+  expiry, and that the token's tenant, connector and capability match the call.
+  Approval tokens are HMAC-signed, expiring, single-use and bound to the
+  credential grant, the exact input hash and the plan hash; the engine verifies
+  them and process steps forward a verified approval to capabilities that
+  require one.
+- Connector calls receive the narrowed grant plus `guardScope`; idempotency
+  reservations are atomic (migration 30). A capability with no verifier does not
+  commit unless `completionPolicy: "acknowledge"`.
+- `openapi.yaml` documents `/api/nexus` and 29 previously missing routes (34
+  total); new `scripts/check-api-contract.mjs` (`npm run check:api`, wired into
+  CI) proves routes↔contract and op-enum in both directions.
+- Docs updated to match: `docs/nexus-sdk/09-processes.md` (abort and reversal),
+  `06-authority-and-grants.md` (what a call token is and is not),
+  `12-troubleshooting.md`; the earlier "declared but not enforced" notes are
+  replaced by what the code now does.
+
 ## 2026-11-29 (Nexus SDK documentation)
 
 - New developer documentation set under `docs/nexus-sdk/` (14 pages, Mermaid
